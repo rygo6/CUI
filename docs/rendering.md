@@ -1,23 +1,31 @@
 # Rendering
 
-CUI turns every shape into vertices of a single format and a few draw commands. A renderer only needs one shader.
+CUI turns every shape into a 40-byte record, and polygons, meshes and dither into vertices of a single format, in a few draw commands. A renderer needs one fragment shader, with a vertex shader for records and one for triangles.
 
 ## Draw data
 
 ```c
 typedef struct cui_draw_data {
-    const cui_vertex *vertices;  int vertex_count;
-    const uint32_t *indices;     int index_count;     /* triangles */
-    const cui_draw_cmd *commands; int command_count;
-    int width_px, height_px;                         /* framebuffer size */
-    cui_color clear_color;                           /* the theme background */
+    const cui_vertex *vertices;
+    int vertex_count;
+    const uint32_t *indices;         /* triangles */
+    int index_count;
+    const cui_draw_cmd *commands;
+    int command_count;
+    const cui_instance *instances;   /* shapes, lines and arcs */
+    int instance_count;
+    int width_px, height_px;         /* framebuffer size */
+    cui_color clear_color;           /* the theme background */
     cui_texture font_atlas;
 } cui_draw_data;
 
 typedef struct cui_draw_cmd {
-    cui_rect clip;            /* scissor in pixels, top left origin */
-    cui_texture texture;      /* 0 = font atlas */
-    uint32_t index_offset, index_count;
+    cui_rect clip;                   /* scissor in pixels, top left origin */
+    cui_texture texture;             /* 0 = font atlas */
+    uint32_t index_offset;
+    uint32_t index_count;            /* triangles, or */
+    uint32_t instance_offset;
+    uint32_t instance_count;         /* instances: never both */
 } cui_draw_cmd;
 ```
 
@@ -49,6 +57,39 @@ All fields except `x, y, u, v, lx, ly, color` are the same for every vertex of a
 | `CUI_SHADE_DITHER` | 5 | Ordered dither: `border_color` where `border` ≤ the 8×8 Bayer threshold of cell `floor(u, v)` < `color.a`, masked by the rounded rectangle |
 
 Dither vertices carry the cell grid in `u, v` (in cells, interpolated), the density in `color.a` (interpolated) and a floor in `border`. Each cell is either the dot color or nothing, so the dither components (the dither progress bar, the pattern meter, dither area fills and the veil) look the same in every renderer. A renderer that skips mode 5 still draws everything else.
+
+## Instances (40 bytes)
+
+An axis-aligned shape (a rounded rectangle, a shadow, an image, a glyph) is one `cui_instance` in `cui_draw_data.instances`, as is each line segment and arc, and a draw command holds records or triangles, never both.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `x0, y0, x1, y1` | 4 × int16 | The shape's bounds to the nearest quarter pixel, clamped to ±8191 pixels |
+| `u0, v0, u1, v1` | 4 × uint16 | Its texture rectangle in 65536ths of the texture (exact on the glyph atlas, whose sides are powers of two). `RRECT` and `SHADOW` have no texture and keep the bounds' fractions here |
+| `r_tl, r_tr, r_br, r_bl` | 4 × uint16 | Corner radii, as a length (below) |
+| `param` | uint16 | Border width (RRECT) or blur sigma (SHADOW), as a length |
+| `mode` | uint8 | `CUI_SHADE_TEXT`, `RRECT`, `SHADOW`, `IMAGE`, `LINE` or `ARC` |
+| `shear` | int8 | Slant in 128ths: the quad leans right by `shear / 128` of its height above the bottom edge. Zero is upright |
+| `color_top`, `color_bottom` | 2 × RGBA8 | The fill at the top and bottom edge (the same for a plain fill) |
+| `border_color` | RGBA8 | The border of an `RRECT`. `TEXT`, `IMAGE`, `LINE` and `ARC` have no border and keep the bounds' fractions here |
+
+**A shape is drawn where it was put, not on the nearest quarter pixel:** what a bound's quarter pixel rounds away is kept in a field the mode does not use (`u0, v0, u1, v1` for `RRECT` and `SHADOW`, `border_color` for the rest).
+
+**A length** (a radius, a border width, a blur, a line's thickness and how far its ends run on) is a uint16 in 64ths of a pixel below 32768, and `512 + (value - 32768) / 4` pixels from there, which reaches as far as the bounds do.
+
+The quad a record stands for is its shape grown by a margin its mode decides, and `cui_instance_vertices`, which writes its four corners out as vertices, is the definition.
+
+A `LINE` record is one segment of a stroke: `x0, y0` and `x1, y1` are its ends, `param` its thickness, `r_bl` and `r_br` how far it runs on past each end, and `r_tl` and `r_tr` how round those ends are.
+
+The two records of a joint share its corners exactly, from the miter vector each keeps in `u0, v0` and `u1, v1` (int16 in 2048ths, zero at an open end), so no pixel is drawn twice where segments meet.
+
+An `ARC` record is one stroked arc: `u0, v0` its centre in quarter pixels, `u1, v1` the direction of its middle, `r_tr, r_br` the sine and cosine of half its sweep (int16 scaled by 32767), `r_tl` its radius, `param` its thickness and `r_bl` 1 for a full ring.
+
+Every renderer draws records as they are:
+
+- **Vulkan, OpenGL (3.3 and ES 3.0), Direct3D 12 and Metal** upload each record once and draw it as an instanced quad, the corner picked by the vertex index (four copies with no instancing were [tried and dropped](performance-experiments.md#records-drawn-without-instancing)).
+- **The software renderer** reads each record through the rasterizer its quads use.
+- **The documentation site's WebGL 2 renderer** (`web/site/js/gl.js`) uploads the records as a texture and draws each as an instance that reads it with `texelFetch`.
 
 ## Reference shader (GLSL 330)
 
