@@ -121,60 +121,30 @@ Ten simulated minutes of each app, run one at a time on an otherwise idle machin
 
 ## Direct3D 12, Vulkan and Metal against OpenGL
 
-The GPU renderers (`cui_gpu_*`: Direct3D 12 on Windows, Vulkan on Linux, Metal on macOS) draw the same vertices with the same shader as the OpenGL renderer. What differs is how the picture reaches the system compositor.
+The GPU renderers (`cui_gpu_*`) draw the same shapes with the same shader as OpenGL; they differ in how the picture reaches the compositor.
 
-**How it was run.** `cui_gpu_bench` (see [How it is measured](#how-it-is-measured)) runs the gallery in a visible window starting at 1240×820 points, held to 60 frames a second: all 30 pages with hovers, clicks, scrolling, 13 jumps to a new window size and 4 one-second corner drags, one idle frame after each action. On each machine pod was not running and the machine was otherwise idle. With no warm-up, the software renderer ran 100 times in a row, then the GPU renderer 100 times, then OpenGL 100 times. A table cell is the mean of those 100 runs. The GPU and memory figures are sampled from outside, about every second on Windows and every 0.2 s on Linux, and are the bench process's own: on Windows the busiest engine in the GPU Engine counters and the Dedicated Usage counter, on Linux the DRM `fdinfo` of the process (GPU time over wall time, and its VRAM or resident GPU memory) plus `nvidia-smi pmon` on NVIDIA. macOS has no per-process counter, so its GPU busy figure is the whole GPU's utilization and its GPU memory is not given. `CUI_GPU=<part of an adapter's name>` picks the adapter for Direct3D 12 and Vulkan.
+**How it was run.** `cui_gpu_bench`, the gallery at 60 frames a second, 15 alternated runs per renderer on an idle machine; each cell is the mean. CPU and RAM are the bench's own; GPU busy and memory are the process's, sampled from outside (Windows GPU counters, Linux DRM `fdinfo`, `nvidia-smi` on NVIDIA). macOS gives only the whole GPU's busy figure. CPU is a share of one core.
 
-**Results** (mean of 100 runs)
-
-| Machine | Renderer | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB | Board power W |
-|---|---|---|---|---|---|---|
-| 14900KS-4090-Win | Software | 14.7 | 0.0 | 37.0 | 0.0 | 75.6 |
-| | Direct3D 12 | 5.7 | 0.2 | 94.5 | 35.1 | 76.2 |
-| | OpenGL | 7.4 | 0.2 | 99.6 | 28.7 | 75.1 |
-| 5950X-6650XT-Win | Software | 20.8 | 0.0 | 33.5 | 0.0 | n/a |
-| | Direct3D 12 | 4.9 | 2.0 | 69.9 | 16.0 | n/a |
-| | OpenGL | 6.7 | 2.4 | 107.8 | 42.6 | n/a |
-| 12900KF-2080Ti-Win | Software | 26.8 | 0.0 | 39.0 | 0.0 | 49.0 |
-| | Direct3D 12 | 5.1 | 2.4 | 96.9 | 41.7 | 48.8 |
-| | OpenGL | 9.8 | 0.5 | 94.2 | 45.4 | 48.7 |
-| HX370-890M-Arch | Software | 46.8 | 0.0 | 53.8 | 0.0 | n/a |
-| | Vulkan | 3.9 | 3.7 | 113.9 | 27.4 | n/a |
-| | OpenGL | 4.4 | 3.7 | 169.1 | 38.9 | n/a |
-| HX370-5070-Ubuntu | Software | 26.1 | 0.0 | 34.4 | 0.0 | n/a |
-| | Vulkan | 10.3 | 7.2 | 231.1 | 22.6 | n/a |
-| | OpenGL | 8.7 | 6.9 | 94.0 | 13.6 | n/a |
-| HX370-890M-Ubuntu | Software | 26.1 | 0.0 | 34.4 | 0.0 | n/a |
-| | Vulkan | 3.9 | 2.4 | 143.0 | 16.4 | n/a |
-| | OpenGL | 4.6 | 2.5 | 127.4 | 9.0 | n/a |
-| 7800X3D-7900XTX-Arch | Software | 17.7 | 0.0 | 34.2 | 0.0 | n/a |
-| | Vulkan | 3.1 | 1.5 | 80.8 | 24.1 | n/a |
-| | OpenGL | 2.4 | 1.6 | 119.0 | 37.0 | n/a |
-| M5-M5-macOS | Software | 69.8 | 5.7 | 272.5 | n/a | n/a |
-| | Metal | 18.7 | 20.0 | 114.2 | n/a | n/a |
-| | OpenGL | 22.0 | 27.0 | 124.8 | n/a | n/a |
-| M4Max-M4Max-macOS | Software | 85.0 | 0.1 | 271.4 | n/a | n/a |
-| | Metal | 20.9 | 0.2 | 113.7 | n/a | n/a |
-| | OpenGL | 23.3 | 0.9 | 124.6 | n/a | n/a |
-| SC8280XP-A690-Arch | Software | 20.4 | 0.0 | 33.0 | 0.0 | n/a |
-| | Vulkan | 10.8 | 1.8 | 25.6 | 16.1 | n/a |
-| | OpenGL | 7.3 | 1.8 | 56.0 | 24.1 | n/a |
-| X2-X2-85-Arch | Software | 23.9 | 0.0 | 51.1 | 0.0 | n/a |
-| | Vulkan | 6.7 | 2.8 | 25.4 | 23.6 | n/a |
-| | OpenGL | 4.2 | 2.4 | 62.2 | 30.7 | n/a |
-| 8EliteG5-A840-Arch | Software | 47.2 | 0.0 | 83.3 | 0.0 | n/a |
-| | Vulkan | 1.8 | 17.7 | 49.0 | 54.1 | n/a |
-| | OpenGL | 1.8 | 11.7 | 103.6 | 66.1 | n/a |
-
-CPU is a share of one core. Board power is the NVIDIA board's, read on the two Windows machines that have one.
+| Machine | Renderer | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB |
+|---|---|---|---|---|---|
+| HX370-890M-Ubuntu | Vulkan | 4.5 | 1.6 | 119 | 29.2 |
+|  | OpenGL | 5.8 | 2.3 | 95 | 48.7 |
+| HX370-5070-Ubuntu | Vulkan | 5.9 | 5.5 | 227 | 34.0 |
+|  | OpenGL | 9.0 | 8.0 | 113 | 15.1 |
+| C7-350-Fedora | Vulkan | 3.1 | 2.5 | 60 | 82.2 |
+|  | OpenGL | 4.3 | 3.9 | 67 | 243.3 |
+| SC8280XP-A690-Arch | Vulkan | 5.2 | 1.5 | 30 | 26.4 |
+|  | OpenGL | 9.0 | 2.2 | 71 | 32.1 |
+| 5950X-6650XT-Win | Direct3D 12 | 5.5 | 2.3 | 70 | 22.5 |
+|  | OpenGL | 6.1 | 2.6 | 106 | 58.5 |
+| 12900KF-2080Ti-Win | Direct3D 12 | 5.0 | 2.2 | 98 | 54.0 |
+|  | OpenGL | 8.8 | 0.6 | 89 | 56.7 |
+| A18Pro-A18Pro-macOS | Metal | 28.3 | 35.8 | 109 | n/a |
+|  | OpenGL | 26.2 | 44.4 | 112 | n/a |
+| M5-M5-macOS | Metal | 18.1 | 15.4 | 110 | n/a |
+|  | OpenGL | 20.2 | 21.3 | 114 | n/a |
 
 **Summary**
 
-- Software rendering costs 15% to 85% of a core; every GPU renderer costs far less (1.8% to 23%).
-- Between the GPU paths there is no single winner: Direct3D 12 and Metal beat OpenGL on CPU, Vulkan wins on the Radeon 890M and loses on the Adreno GPUs and 7800X3D-7900XTX-Arch, and OpenGL wins on the RTX 5070.
-- The GPU renderer uses less RAM than OpenGL except Vulkan on HX370-5070-Ubuntu and HX370-890M-Ubuntu, and Direct3D 12 on 12900KF-2080Ti-Win (97 MB against 94).
-- Board power does not separate the renderers (75 W, and 49 W on 12900KF-2080Ti-Win). macOS GPU busy is the whole GPU's, so it includes the compositor.
-
-To add a machine, run each renderer as above (`cui_gpu_bench --renderer software|opengl|gpu --quiet`), sample the GPU, and add its description and rows. `CUI_GPU=<part of an adapter's name>` picks the adapter for Direct3D 12 and Vulkan; OpenGL uses the driver's choice.
-
-What was tried on top of this and did not lower the cost (instanced shapes, partial redraw, scroll copy and others) is in [Failed performance experiments](performance-experiments.md).
+- The GPU renderer uses less CPU than OpenGL on every machine but the A18 Pro.
+- It keeps the GPU less busy everywhere but the 12900KF-2080Ti-Win, and holds less GPU memory everywhere but the RTX 5070; it takes more RAM than OpenGL on the HX370 machine and the 12900KF-2080Ti-Win.

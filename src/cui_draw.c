@@ -2,14 +2,16 @@
  * and shadows are signed distance fields evaluated per pixel, so corners
  * stay smooth at any size and DPI. Paths use feathered geometry. */
 #include "cui_internal.h"
+#include "cui/cui_render.h"
 
-static cui_draw_cmd *cui__cmd(cui_ctx *ui) {
+static cui_draw_cmd *cui__cmd_of(cui_ctx *ui, bool instanced) {
     cui_draw_list *dl = &ui->dl;
     cui_rect clip = dl->clip_stack[dl->clip_depth - 1];
     if (dl->cmd_count > 0) {
         cui_draw_cmd *c = &dl->cmd[dl->cmd_count - 1];
-        if (c->texture == dl->cur_tex && memcmp(&c->clip, &clip, sizeof clip) == 0) return c;
-        if (c->index_count == 0) { c->texture = dl->cur_tex; c->clip = clip; return c; }
+        bool same_kind = instanced ? c->index_count == 0 : c->instance_count == 0;
+        if (same_kind && c->texture == dl->cur_tex && memcmp(&c->clip, &clip, sizeof clip) == 0) return c;
+        if (c->index_count == 0 && c->instance_count == 0) { c->texture = dl->cur_tex; c->clip = clip; return c; }
     }
     CUI__GROW(ui, dl->cmd, dl->cmd_count, dl->cmd_cap, 1);
     cui_draw_cmd *c = &dl->cmd[dl->cmd_count++];
@@ -17,12 +19,16 @@ static cui_draw_cmd *cui__cmd(cui_ctx *ui) {
     c->texture = dl->cur_tex;
     c->index_offset = (uint32_t)dl->idx_count;
     c->index_count = 0;
+    c->instance_offset = (uint32_t)dl->inst_count;
+    c->instance_count = 0;
     return c;
 }
 
+static cui_draw_cmd *cui__cmd(cui_ctx *ui) { return cui__cmd_of(ui, false); }
+
 void cui__draw_reset(cui_ctx *ui) {
     cui_draw_list *dl = &ui->dl;
-    dl->vtx_count = dl->idx_count = dl->cmd_count = 0;
+    dl->vtx_count = dl->idx_count = dl->cmd_count = dl->inst_count = 0;
     dl->clip_depth = 1;
     cui_rect full = { 0, 0, ui->vw * ui->scale, ui->vh * ui->scale };
     dl->clip_stack[0] = full;
@@ -102,49 +108,150 @@ static bool cui__clip_rejects(cui_ctx *ui, float x0, float y0, float x1, float y
     return x1 < c.x || y1 < c.y || x0 > c.x + c.w || y0 > c.y + c.h || c.w <= 0 || c.h <= 0;
 }
 
+/* ---- instances ---- */
+
+typedef char cui__instance_is_40_bytes[sizeof(cui_instance) == 40 ? 1 : -1];
+
+static bool cui__quarter(float v, float lo, float hi, int *out) {
+    float q = v * 4.0f;
+    q = q < 0 ? q - 0.5f : q + 0.5f;
+    if (!(q >= lo && q <= hi)) return false;
+    *out = (int)q;
+    return true;
+}
+
+static int cui__unit16(float v) { return CUI_MIN((int)(CUI_CLAMP(v, 0.0f, 1.0f) * 65536.0f + 0.5f), 65535); }   /* 65536ths: atlas texels exact */
+static int cui__quarter_in(float v, int lo, int hi) {
+    float q = v * 4.0f;
+    q = q < 0 ? q - 0.5f : q + 0.5f;
+    return q <= (float)lo ? lo : q >= (float)hi ? hi : (int)q;
+}
+
+
+static cui_instance *cui__reserve_instance(cui_ctx *ui) {
+    cui_draw_list *dl = &ui->dl;
+    cui_draw_cmd *c = cui__cmd_of(ui, true);
+    CUI__GROW(ui, dl->inst, dl->inst_count, dl->inst_cap, 1);
+    cui_instance *in = &dl->inst[dl->inst_count++];
+    c->instance_count++;
+    return in;
+}
+
+/* The values of one shape as quarter pixels and texture fractions; false when one does not fit. */
+typedef struct { int x0, y0, x1, y1, u0, v0, u1, v1, r[4], param; } cui__packed;
+
+static inline int cui__q4(float v) { float q = v * 4.0f; return (int)(q < 0 ? q - 0.5f : q + 0.5f); }   /* in range: no clamp */
+
+/* a shape past a record's range keeps its visible part: the far edge is clamped and the texture follows */
+static void cui__pack(cui__packed *p, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                      const float r[4], float param) {
+    if (x0 > -8191.0f && y0 > -8191.0f && x1 < 8191.0f && y1 < 8191.0f && x0 <= x1 && y0 <= y1 &&
+        r[0] >= 0 && r[1] >= 0 && r[2] >= 0 && r[3] >= 0 && CUI_MAX(CUI_MAX(r[0], r[1]), CUI_MAX(r[2], r[3])) < 16383.0f && param >= 0 && param < 16383.0f) {
+        p->x0 = cui__q4(x0); p->y0 = cui__q4(y0);   /* the common case: everything fits */
+        p->x1 = CUI_MAX(cui__q4(x1), p->x0 + 1); p->y1 = CUI_MAX(cui__q4(y1), p->y0 + 1);
+        p->u0 = cui__unit16(u0); p->v0 = cui__unit16(v0); p->u1 = cui__unit16(u1); p->v1 = cui__unit16(v1);
+        p->r[0] = cui__q4(r[0]); p->r[1] = cui__q4(r[1]); p->r[2] = cui__q4(r[2]); p->r[3] = cui__q4(r[3]);
+        p->param = cui__q4(param);
+        return;
+    }
+    float lim = 8191.75f, cx0 = CUI_CLAMP(x0, -lim, lim), cx1 = CUI_CLAMP(x1, -lim, lim), cy0 = CUI_CLAMP(y0, -lim, lim), cy1 = CUI_CLAMP(y1, -lim, lim);
+    if ((cx0 != x0 || cx1 != x1) && x1 > x0) { float du = (u1 - u0) / (x1 - x0); u1 = u0 + (cx1 - x0) * du; u0 += (cx0 - x0) * du; }
+    if ((cy0 != y0 || cy1 != y1) && y1 > y0) { float dv = (v1 - v0) / (y1 - y0); v1 = v0 + (cy1 - y0) * dv; v0 += (cy0 - y0) * dv; }
+    p->x0 = cui__quarter_in(cx0, -32768, 32767); p->y0 = cui__quarter_in(cy0, -32768, 32767);
+    p->x1 = CUI_MAX(cui__quarter_in(cx1, -32768, 32767), p->x0 + 1); p->y1 = CUI_MAX(cui__quarter_in(cy1, -32768, 32767), p->y0 + 1);
+    p->u0 = cui__unit16(u0); p->v0 = cui__unit16(v0); p->u1 = cui__unit16(u1); p->v1 = cui__unit16(v1);
+    for (int i = 0; i < 4; i++) p->r[i] = cui__quarter_in(r[i], 0, 65535);
+    p->param = cui__quarter_in(param, 0, 65535);
+}
+
+/* The lean of a quad whose bottom edge is at y, while the draw list shears (cui_draw_list.shear):
+ * the record's shear in 128ths, and how far its bottom edge moves. 0 and no move otherwise. */
+static int cui__shear_of(cui_ctx *ui, float bottom, float *dx) {
+    if (ui->dl.shear == 0) { *dx = 0; return 0; }
+    int q = (int)lroundf(ui->dl.shear * 128.0f);
+    q = CUI_CLAMP(q, -127, 127);
+    *dx = (float)q / 128.0f * (ui->dl.shear_base - bottom);
+    return q;
+}
+
+static void cui__emit_instance(cui_ctx *ui, const cui__packed *p, int mode, int shear, cui_color top, cui_color bottom, cui_color border) {
+    cui_instance *in = cui__reserve_instance(ui);
+    *in = (cui_instance){ .x0 = (int16_t)p->x0, .y0 = (int16_t)p->y0, .x1 = (int16_t)p->x1, .y1 = (int16_t)p->y1,
+                          .u0 = (uint16_t)p->u0, .v0 = (uint16_t)p->v0, .u1 = (uint16_t)p->u1, .v1 = (uint16_t)p->v1,
+                          .r_tl = (uint16_t)p->r[0], .r_tr = (uint16_t)p->r[1], .r_br = (uint16_t)p->r[2], .r_bl = (uint16_t)p->r[3],
+                          .param = (uint16_t)p->param, .mode = (uint8_t)mode, .shear = (int8_t)shear,
+                          .color_top = top, .color_bottom = bottom, .border_color = border };
+}
+
+void cui_instance_vertices(const cui_instance *in, cui_vertex v[4]) {
+    float x0 = in->x0 * 0.25f, y0 = in->y0 * 0.25f, x1 = in->x1 * 0.25f, y1 = in->y1 * 0.25f;
+    if (in->mode == CUI_SHADE_LINE) {
+        /* a box along the stroke, each end run on by its own amount, half a pixel out for the soft edge */
+        float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+        if (len > 0) { dx /= len; dy /= len; } else { dx = 1; dy = 0; }
+        float r0 = in->r_tl * 0.25f, r1 = in->r_tr * 0.25f, e0 = in->r_bl * 0.25f, e1 = in->r_br * 0.25f;
+        float hl = (len + e0 + e1) * 0.5f, ht = CUI_MAX(in->param * 0.125f, 0.5f);
+        float mx = (x0 + x1) * 0.5f + dx * (e1 - e0) * 0.5f, my = (y0 + y1) * 0.5f + dy * (e1 - e0) * 0.5f;
+        memset(v, 0, sizeof(cui_vertex) * 4);
+        for (int i = 0; i < 4; i++) {
+            float lx = (i == 1 || i == 2 ? 1.0f : -1.0f) * (hl + 0.5f), ly = (i >= 2 ? 1.0f : -1.0f) * (ht + 0.5f);
+            v[i].x = mx + dx * lx - dy * ly; v[i].y = my + dy * lx + dx * ly;
+            v[i].lx = lx; v[i].ly = ly; v[i].hw = hl; v[i].hh = ht;
+            v[i].r_tl = v[i].r_bl = r0; v[i].r_tr = v[i].r_br = r1;
+            v[i].mode = (float)CUI_SHADE_RRECT;
+            v[i].color = in->color_top;
+            v[i].border_color = in->border_color;
+        }
+        return;
+    }
+    if (in->mode == CUI_SHADE_ARC) {   /* only its quad: no vertex mode shades an arc */
+        float px[4] = { x0, x1, x1, x0 }, py[4] = { y0, y0, y1, y1 };
+        memset(v, 0, sizeof(cui_vertex) * 4);
+        for (int i = 0; i < 4; i++) {
+            v[i].x = px[i]; v[i].y = py[i];
+            v[i].mode = (float)CUI_SHADE_ARC;
+            v[i].color = in->color_top;
+        }
+        return;
+    }
+    float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hw = (x1 - x0) * 0.5f, hh = (y1 - y0) * 0.5f;
+    float param = in->param * 0.25f;
+    float pad = in->mode == CUI_SHADE_SHADOW ? param * 3.0f : (in->mode == CUI_SHADE_RRECT || in->mode == CUI_SHADE_IMAGE) ? 1.0f : 0.0f;
+    float u0 = in->u0 / 65536.0f, v0 = in->v0 / 65536.0f, u1 = in->u1 / 65536.0f, v1 = in->v1 / 65536.0f;
+    float px[4] = { x0 - pad, x1 + pad, x1 + pad, x0 - pad }, py[4] = { y0 - pad, y0 - pad, y1 + pad, y1 + pad };
+    memset(v, 0, sizeof(cui_vertex) * 4);
+    for (int i = 0; i < 4; i++) {
+        v[i].x = px[i] + in->shear / 128.0f * (y1 - py[i]); v[i].y = py[i];
+        v[i].lx = px[i] - cx; v[i].ly = py[i] - cy;
+        v[i].hw = hw; v[i].hh = hh;
+        v[i].u = u0 + (v[i].lx + hw) / (2 * hw) * (u1 - u0);
+        v[i].v = v0 + (v[i].ly + hh) / (2 * hh) * (v1 - v0);
+        v[i].r_tl = in->r_tl * 0.25f; v[i].r_tr = in->r_tr * 0.25f; v[i].r_br = in->r_br * 0.25f; v[i].r_bl = in->r_bl * 0.25f;
+        v[i].border = param;
+        v[i].mode = (float)in->mode;
+        v[i].color = i < 2 ? in->color_top : in->color_bottom;
+        v[i].border_color = in->border_color;
+    }
+}
+
 /* Emits one SDF quad in pixel space (before transform). */
-static void cui__sdf_quad(cui_ctx *ui, float cx, float cy, float hw, float hh, float expand,
-                          cui_corners rad, float border, int mode,
-                          cui_color c_tl, cui_color c_tr, cui_color c_br, cui_color c_bl, cui_color bc,
-                          cui_texture tex, float u0, float v0, float u1, float v1) {
+static void cui__sdf_quad(cui_ctx *ui, float cx, float cy, float hw, float hh, float expand, cui_corners rad, float border,
+                          int mode, cui_color top, cui_color bottom, cui_color bc, cui_texture tex, float u0, float v0, float u1, float v1) {
     cui_xform x = cui__xf(ui);
     float s = x.scale;
     float ncx = cx * s + x.ox, ncy = cy * s + x.oy;
     float nhw = hw * s, nhh = hh * s, ne = expand * s;
     if (mode == CUI_SHADE_RRECT || mode == CUI_SHADE_IMAGE) ne = CUI_MAX(ne, 1.0f);
-    float x0 = ncx - nhw - ne, y0 = ncy - nhh - ne, x1 = ncx + nhw + ne, y1 = ncy + nhh + ne;
-    if (cui__clip_rejects(ui, x0, y0, x1, y1)) return;
-    float a = x.alpha;
+    if (cui__clip_rejects(ui, ncx - nhw - ne, ncy - nhh - ne, ncx + nhw + ne, ncy + nhh + ne)) return;
+    float a = x.alpha, maxr = CUI_MIN(nhw, nhh);
     cui__set_texture(ui, tex);
-    uint32_t base;
-    cui_vertex *v = cui__reserve(ui, 4, 6, &base);
-    float px[4] = { x0, x1, x1, x0 }, py[4] = { y0, y0, y1, y1 };
-    float uu[4] = { u0, u1, u1, u0 }, vv[4] = { v0, v0, v1, v1 };
-    cui_color cc[4] = { c_tl, c_tr, c_br, c_bl };
-    float maxr = CUI_MIN(nhw, nhh);
-    for (int i = 0; i < 4; i++) {
-        v[i].x = px[i]; v[i].y = py[i];
-        v[i].lx = px[i] - ncx; v[i].ly = py[i] - ncy;
-        v[i].hw = nhw; v[i].hh = nhh;
-        v[i].r_tl = CUI_MIN(rad.tl * s, maxr); v[i].r_tr = CUI_MIN(rad.tr * s, maxr);
-        v[i].r_br = CUI_MIN(rad.br * s, maxr); v[i].r_bl = CUI_MIN(rad.bl * s, maxr);
-        if (mode == CUI_SHADE_SHADOW) { v[i].r_tl = rad.tl * s; v[i].r_tr = rad.tr * s; v[i].r_br = rad.br * s; v[i].r_bl = rad.bl * s; }
-        v[i].border = border * s;
-        v[i].mode = (float)mode;
-        v[i].color = cui__xa(cc[i], a);
-        v[i].border_color = cui__xa(bc, a);
-        v[i].u = uu[i]; v[i].v = vv[i];
-    }
-    /* the uvs above map to the expanded quad; correct them for images */
-    if (mode == CUI_SHADE_IMAGE && ne > 0) {
-        float du = (u1 - u0) / (2 * nhw), dv = (v1 - v0) / (2 * nhh);
-        for (int i = 0; i < 4; i++) {
-            v[i].u = u0 + (v[i].lx + nhw) * du;
-            v[i].v = v0 + (v[i].ly + nhh) * dv;
-        }
-    }
-    uint32_t *ix = cui__idx(ui, 6);
-    ix[0] = base; ix[1] = base + 1; ix[2] = base + 2; ix[3] = base; ix[4] = base + 2; ix[5] = base + 3;
+    float r[4] = { rad.tl * s, rad.tr * s, rad.br * s, rad.bl * s };
+    for (int i = 0; i < 4 && mode != CUI_SHADE_SHADOW; i++) r[i] = CUI_MIN(r[i], maxr);
+    cui__packed p;
+    float lean;
+    int shear = cui__shear_of(ui, ncy + nhh, &lean);
+    cui__pack(&p, ncx - nhw + lean, ncy - nhh, ncx + nhw + lean, ncy + nhh, u0, v0, u1, v1, r, border * s);
+    cui__emit_instance(ui, &p, mode, shear, cui__xa(top, a), cui__xa(bottom, a), cui__xa(bc, a));
 }
 
 static inline cui_corners cui__scale_corners(cui_corners c, float s) { c.tl *= s; c.tr *= s; c.br *= s; c.bl *= s; return c; }
@@ -154,7 +261,7 @@ void cui_draw_rect(cui_ctx *ui, cui_rect r, cui_corners rad, cui_color fill) {
     if (fill.a == 0 || r.w <= 0 || r.h <= 0) return;
     float s = ui->scale;
     cui__sdf_quad(ui, (r.x + r.w * 0.5f) * s, (r.y + r.h * 0.5f) * s, r.w * 0.5f * s, r.h * 0.5f * s, 1,
-                  cui__scale_corners(rad, s), 0, CUI_SHADE_RRECT, fill, fill, fill, fill, fill, 0, 0, 0, 0, 0);
+                  cui__scale_corners(rad, s), 0, CUI_SHADE_RRECT, fill, fill, fill, 0, 0, 0, 0, 0);
 }
 
 void cui_draw_rect_border(cui_ctx *ui, cui_rect r, cui_corners rad, cui_color fill, cui_color border, float bw) {
@@ -166,7 +273,7 @@ void cui_draw_rect_border(cui_ctx *ui, cui_rect r, cui_corners rad, cui_color fi
     /* hairlines stay at least one device pixel wide */
     float bpx = CUI_MAX(bw * s, 1.0f);
     cui__sdf_quad(ui, (r.x + r.w * 0.5f) * s, (r.y + r.h * 0.5f) * s, r.w * 0.5f * s, r.h * 0.5f * s, 1,
-                  cui__scale_corners(rad, s), bpx, CUI_SHADE_RRECT, fill, fill, fill, fill, border, 0, 0, 0, 0, 0);
+                  cui__scale_corners(rad, s), bpx, CUI_SHADE_RRECT, fill, fill, border, 0, 0, 0, 0, 0);
 }
 
 void cui_draw_rect_gradient(cui_ctx *ui, cui_rect r, cui_corners rad, cui_color top, cui_color bottom) {
@@ -177,7 +284,7 @@ void cui_draw_rect_gradient(cui_ctx *ui, cui_rect r, cui_corners rad, cui_color 
     /* vertex colors interpolate over the expanded quad; expansion is 1px so
      * the error is invisible */
     cui__sdf_quad(ui, (r.x + r.w * 0.5f) * s, (r.y + r.h * 0.5f) * s, r.w * 0.5f * s, r.h * 0.5f * s, 1,
-                  cui__scale_corners(rad, s), 0, CUI_SHADE_RRECT, top, top, bottom, bottom, top, 0, 0, 0, 0, 0);
+                  cui__scale_corners(rad, s), 0, CUI_SHADE_RRECT, top, bottom, top, 0, 0, 0, 0, 0);
 }
 
 void cui_draw_shadow(cui_ctx *ui, cui_rect r, cui_corners rad, float blur, float spread, cui_vec2 off, cui_color color) {
@@ -190,7 +297,7 @@ void cui_draw_shadow(cui_ctx *ui, cui_rect r, cui_corners rad, float blur, float
     cui_corners rr = cui__scale_corners(rad, s);
     rr.tl += spread * s; rr.tr += spread * s; rr.br += spread * s; rr.bl += spread * s;
     float cx = (r.x + r.w * 0.5f + off.x) * s, cy = (r.y + r.h * 0.5f + off.y) * s;
-    cui__sdf_quad(ui, cx, cy, hw, hh, sigma * 3.0f, rr, sigma, CUI_SHADE_SHADOW, color, color, color, color, color, 0, 0, 0, 0, 0);
+    cui__sdf_quad(ui, cx, cy, hw, hh, sigma * 3.0f, rr, sigma, CUI_SHADE_SHADOW, color, color, color, 0, 0, 0, 0, 0);
 }
 
 void cui_draw_circle(cui_ctx *ui, cui_vec2 c, float radius, cui_color color) {
@@ -204,7 +311,7 @@ void cui_draw_image(cui_ctx *ui, cui_texture tex, cui_rect r, cui_rect uv, cui_c
     if (!tex || r.w <= 0 || r.h <= 0) return;
     float s = ui->scale;
     cui__sdf_quad(ui, (r.x + r.w * 0.5f) * s, (r.y + r.h * 0.5f) * s, r.w * 0.5f * s, r.h * 0.5f * s, 0,
-                  cui__scale_corners(rad, s), 0, CUI_SHADE_IMAGE, tint, tint, tint, tint, tint, tex,
+                  cui__scale_corners(rad, s), 0, CUI_SHADE_IMAGE, tint, tint, tint, tex,
                   uv.x, uv.y, uv.x + uv.w, uv.y + uv.h);
 }
 
@@ -219,16 +326,42 @@ void cui__draw_glyph_quad(cui_ctx *ui, float x0, float y0, float x1, float y1,
     }
     if (cui__clip_rejects(ui, x0, y0, x1, y1)) return;
     cui__set_texture(ui, 0);
-    uint32_t base;
-    cui_vertex *v = cui__reserve(ui, 4, 6, &base);
-    float px[4] = { x0, x1, x1, x0 }, py[4] = { y0, y0, y1, y1 };
-    float uu[4] = { u0, u1, u1, u0 }, vv[4] = { v0, v0, v1, v1 };
-    for (int i = 0; i < 4; i++) {
-        v[i].x = px[i]; v[i].y = py[i]; v[i].u = uu[i]; v[i].v = vv[i];
-        v[i].mode = CUI_SHADE_TEXT; v[i].color = c;
+    float lean;
+    int shear = cui__shear_of(ui, y1, &lean);
+    if (x0 + lean > -8191.0f && y0 > -8191.0f && x1 + lean < 8191.0f && y1 < 8191.0f && x1 >= x0 && y1 >= y0) {   /* the common case */
+        int qx = cui__q4(x0 + lean), qy = cui__q4(y0), qw = CUI_MAX(cui__q4(x1 - x0), 1), qh = CUI_MAX(cui__q4(y1 - y0), 1);
+        cui_instance *in = cui__reserve_instance(ui);
+        *in = (cui_instance){ .x0 = (int16_t)qx, .y0 = (int16_t)qy, .x1 = (int16_t)CUI_MIN(qx + qw, 32767), .y1 = (int16_t)CUI_MIN(qy + qh, 32767),
+                              .u0 = (uint16_t)cui__unit16(u0), .v0 = (uint16_t)cui__unit16(v0), .u1 = (uint16_t)cui__unit16(u1), .v1 = (uint16_t)cui__unit16(v1),
+                              .mode = CUI_SHADE_TEXT, .shear = (int8_t)shear, .color_top = c, .color_bottom = c, .border_color = c };
+        return;
     }
-    uint32_t *ix = cui__idx(ui, 6);
-    ix[0] = base; ix[1] = base + 1; ix[2] = base + 2; ix[3] = base; ix[4] = base + 2; ix[5] = base + 3;
+    static const float square[4] = { 0, 0, 0, 0 };
+    cui__packed p;
+    cui__pack(&p, x0 + lean, y0, x1 + lean, y1, u0, v0, u1, v1, square, 0);
+    /* the size is kept exact, so a glyph is not resampled when its origin lands between quarter pixels */
+    p.x1 = CUI_MIN(p.x0 + cui__quarter_in(x1 - x0, 1, 65535), 32767); p.y1 = CUI_MIN(p.y0 + cui__quarter_in(y1 - y0, 1, 65535), 32767);
+    cui__emit_instance(ui, &p, CUI_SHADE_TEXT, shear, c, c, c);
+}
+
+/* A glyph of the atlas at a pixel position: its texture rectangle stays in integers, exact for a power-of-two atlas. */
+void cui__draw_glyph(cui_ctx *ui, float x, float y, const cui_glyph *g, cui_color c) {
+    int aw = ui->atlas_w, ah = ui->atlas_h;
+    float x1 = x + g->w, y1 = y + g->h;
+    bool exact = aw > 0 && ah > 0 && aw <= 65536 && ah <= 65536 && !(aw & (aw - 1)) && !(ah & (ah - 1));
+    if (!exact || ui->dl.shear != 0 || !cui__xf_identity(cui__xf(ui)) || !(x > -8191.0f && y > -8191.0f && x1 < 8191.0f && y1 < 8191.0f)) {
+        float iw = 1.0f / aw, ih = 1.0f / ah;
+        cui__draw_glyph_quad(ui, x, y, x1, y1, g->ax * iw, g->ay * ih, (g->ax + g->w) * iw, (g->ay + g->h) * ih, c);
+        return;
+    }
+    if (cui__clip_rejects(ui, x, y, x1, y1)) return;
+    cui__set_texture(ui, 0);
+    int qx = cui__q4(x), qy = cui__q4(y), su = 65536 / aw, sv = 65536 / ah;
+    cui_instance *in = cui__reserve_instance(ui);
+    *in = (cui_instance){ .x0 = (int16_t)qx, .y0 = (int16_t)qy, .x1 = (int16_t)CUI_MIN(qx + g->w * 4, 32767), .y1 = (int16_t)CUI_MIN(qy + g->h * 4, 32767),
+                          .u0 = (uint16_t)(g->ax * su), .v0 = (uint16_t)(g->ay * sv),
+                          .u1 = (uint16_t)CUI_MIN((g->ax + g->w) * su, 65535), .v1 = (uint16_t)CUI_MIN((g->ay + g->h) * sv, 65535),
+                          .mode = CUI_SHADE_TEXT, .color_top = c, .color_bottom = c, .border_color = c };
 }
 
 /* ---- paths (pixel space after transform) ---- */
@@ -237,65 +370,94 @@ static void cui__solid_vertex(cui_vertex *v, float x, float y, cui_color c) {
     v->x = x; v->y = y; v->mode = CUI_SHADE_SOLID; v->color = c;
 }
 
+static void cui__polyline_px(cui_ctx *ui, const cui_vec2 *pts, int n, float thick, cui_color col, bool closed);
+/* a line reaching past a record's range: each segment cut to it and drawn on its own */
+static void cui__polyline_cut(cui_ctx *ui, const cui_vec2 *pts, int n, float thick, cui_color col, bool closed) {
+    const float lim = 8191.0f;
+    for (int i = 0; i < (closed ? n : n - 1); i++) {
+        cui_vec2 a = pts[i], b = pts[(i + 1) % n];
+        float t0 = 0, t1 = 1, d[2] = { b.x - a.x, b.y - a.y }, o[2] = { a.x, a.y };
+        bool keep = true;
+        for (int k = 0; k < 2 && keep; k++) {
+            if (fabsf(d[k]) < 1e-6f) { keep = fabsf(o[k]) <= lim; continue; }
+            float u = (-lim - o[k]) / d[k], v = (lim - o[k]) / d[k];
+            t0 = CUI_MAX(t0, CUI_MIN(u, v)); t1 = CUI_MIN(t1, CUI_MAX(u, v));
+            keep = t0 < t1;
+        }
+        if (!keep) continue;
+        cui_vec2 seg[2] = { { a.x + d[0] * t0, a.y + d[1] * t0 }, { a.x + d[0] * t1, a.y + d[1] * t1 } };
+        cui__polyline_px(ui, seg, 2, thick, col, false);
+    }
+}
 static void cui__polyline_px(cui_ctx *ui, const cui_vec2 *pts, int n, float thick, cui_color col, bool closed) {
     if (n < 2) return;
     cui__set_texture(ui, 0);
-    int segs = closed ? n : n - 1;
     float aa = 1.0f;
     float hw = thick * 0.5f;
-    bool thin = hw < 0.5f;
-    if (thin) { col.a = (uint8_t)(col.a * (thick > 0 ? thick : 1)); hw = 0.5f; }
-    cui_color trans = col; trans.a = 0;
-    /* normals per point */
-    cui_vec2 *nrm = cui__frame_alloc(ui, sizeof(cui_vec2) * (size_t)n);
-    for (int i = 0; i < segs; i++) {
-        int j = (i + 1) % n;
-        float dx = pts[j].x - pts[i].x, dy = pts[j].y - pts[i].y;
-        float l = sqrtf(dx * dx + dy * dy);
-        if (l > 0) { dx /= l; dy /= l; }
-        nrm[i].x = dy; nrm[i].y = -dx;
-    }
-    if (!closed) nrm[n - 1] = nrm[n - 2];
-    uint32_t base;
-    int caps = closed ? 0 : 2;   /* open lines get a soft fringe across each end too, so cut ends do not stair-step */
-    cui_vertex *v = cui__reserve(ui, n * 4 + caps * 4, segs * 18 + caps * 18, &base);
+    if (hw < 0.5f) { col.a = (uint8_t)(col.a * (thick > 0 ? thick : 1)); hw = 0.5f; }
+    /* one record a segment; neighbours share their joint's corners exactly, so no pixel is drawn twice */
+    for (int i = 0; i < n; i++)
+        if (fabsf(pts[i].x) > 8191.0f || fabsf(pts[i].y) > 8191.0f) { cui__polyline_cut(ui, pts, n, thick, col, closed); return; }
+    int m = 0, t = cui__quarter_in(hw * 2.0f + aa, 1, 65535);
+    float ht = hw + aa * 0.5f;
+    int *q = cui__frame_alloc(ui, sizeof(int) * (size_t)n * 2);   /* points to a quarter pixel, repeats dropped */
     for (int i = 0; i < n; i++) {
-        cui_vec2 na = (i == 0 && !closed) ? nrm[0] : nrm[(i - 1 + n) % n];
-        cui_vec2 nb = nrm[i];
-        if (!closed && i == n - 1) nb = na;
-        float mx = (na.x + nb.x) * 0.5f, my = (na.y + nb.y) * 0.5f;
-        float d2 = mx * mx + my * my;
-        if (d2 > 0.000001f) { float inv = 1.0f / d2; if (inv > 25.0f) inv = 25.0f; mx *= inv; my *= inv; }
-        float p = hw, o = hw + aa;
-        cui__solid_vertex(&v[i * 4 + 0], pts[i].x + mx * o, pts[i].y + my * o, trans);
-        cui__solid_vertex(&v[i * 4 + 1], pts[i].x + mx * p, pts[i].y + my * p, col);
-        cui__solid_vertex(&v[i * 4 + 2], pts[i].x - mx * p, pts[i].y - my * p, col);
-        cui__solid_vertex(&v[i * 4 + 3], pts[i].x - mx * o, pts[i].y - my * o, trans);
+        int x = cui__quarter_in(pts[i].x, -32768, 32767), y = cui__quarter_in(pts[i].y, -32768, 32767);
+        if (m == 0 || x != q[m * 2 - 2] || y != q[m * 2 - 1]) { q[m * 2] = x; q[m * 2 + 1] = y; m++; }
     }
-    uint32_t *ix = cui__idx(ui, segs * 18 + caps * 18);
-    for (int i = 0; i < segs; i++) {
-        uint32_t a = base + (uint32_t)i * 4, b = base + (uint32_t)((i + 1) % n) * 4;
-        uint32_t q[18] = { a + 0, b + 0, b + 1, a + 0, b + 1, a + 1,
-                           a + 1, b + 1, b + 2, a + 1, b + 2, a + 2,
-                           a + 2, b + 2, b + 3, a + 2, b + 3, a + 3 };
-        memcpy(ix + i * 18, q, sizeof q);
+    if (closed && m > 2 && q[0] == q[m * 2 - 2] && q[1] == q[m * 2 - 1]) m--;
+    int sc = m < 2 ? 0 : closed ? m : m - 1;
+    float *d = cui__frame_alloc(ui, sizeof(float) * (size_t)(sc * 3 + m + 1));   /* directions, lengths, reach */
+    float *len = d + sc * 2, *reach = len + sc;
+    int16_t *mit = cui__frame_alloc(ui, sizeof(int16_t) * (size_t)(m * 2 + 2));   /* miter vectors, 2048ths */
+    for (int i = 0; i < sc; i++) {
+        int e = (i + 1) % m;
+        float dx = (float)(q[e * 2] - q[i * 2]) * 0.25f, dy = (float)(q[e * 2 + 1] - q[i * 2 + 1]) * 0.25f;
+        len[i] = sqrtf(dx * dx + dy * dy);
+        d[i * 2] = dx / len[i]; d[i * 2 + 1] = dy / len[i];
     }
-    if (caps) {
-        for (int e = 0; e < 2; e++) {
-            int end = e == 0 ? 0 : n - 1;
-            /* the outward tangent at this end */
-            cui_vec2 tn = e == 0 ? (cui_vec2){ -nrm[0].y, nrm[0].x } : (cui_vec2){ nrm[n - 2].y, -nrm[n - 2].x };
-            cui_vec2 t = { -tn.x * aa, -tn.y * aa };
-            uint32_t a = base + (uint32_t)end * 4, c = base + (uint32_t)(n * 4 + e * 4);
-            for (int k = 0; k < 4; k++) {
-                cui_vertex *src = &v[end * 4 + k];
-                cui__solid_vertex(&v[n * 4 + e * 4 + k], src->x + t.x, src->y + t.y, trans);
-            }
-            uint32_t q[18] = { a + 0, c + 0, c + 1, a + 0, c + 1, a + 1,
-                               a + 1, c + 1, c + 2, a + 1, c + 2, a + 2,
-                               a + 2, c + 2, c + 3, a + 2, c + 3, a + 3 };
-            memcpy(ix + segs * 18 + e * 18, q, sizeof q);
+    for (int p = 0; p < m && sc; p++) {
+        reach[p] = -1.0f; mit[p * 2] = mit[p * 2 + 1] = 0;
+        if (closed ? sc != m : p == 0 || p == m - 1) continue;
+        int a = closed ? (p + sc - 1) % sc : p - 1;
+        float ux = d[a * 2], uy = d[a * 2 + 1], vx = d[p * 2], vy = d[p * 2 + 1];
+        float c = ux * vx + uy * vy, sn = fabsf(ux * vy - uy * vx);
+        reach[p] = c <= -0.999f ? 1e9f : sn / (1.0f + c);   /* tan of half the turn: a mitre's reach in half thicknesses */
+        if (reach[p] > 12.0f) continue;   /* a turn past about 170 degrees: uncut */
+        float mx = (-uy - vy) / (1.0f + c), my = (ux + vx) / (1.0f + c);   /* the left offset at the joint, per unit */
+        mit[p * 2] = (int16_t)(mx * 2048.0f + (mx < 0 ? -0.5f : 0.5f)); mit[p * 2 + 1] = (int16_t)(my * 2048.0f + (my < 0 ? -0.5f : 0.5f));
+    }
+    /* a joint whose corners would cross on a short segment's inner side goes uncut */
+    float side = CUI_MAX(t * 0.125f, 0.5f) + 0.5f;   /* a corner sits half a pixel past the edge */
+    for (bool changed = true; changed && sc;) {
+        changed = false;
+        for (int i = 0; i < sc; i++) {
+            int e = (i + 1) % m;
+            bool c0 = mit[i * 2] || mit[i * 2 + 1], c1 = mit[e * 2] || mit[e * 2 + 1];
+            if (!c0 && !c1) continue;
+            float m0 = (mit[i * 2] * d[i * 2] + mit[i * 2 + 1] * d[i * 2 + 1]) / 2048.0f;
+            float m1 = (mit[e * 2] * d[i * 2] + mit[e * 2 + 1] * d[i * 2 + 1]) / 2048.0f;
+            float lo = c0 ? side * fabsf(m0) : -side, hi = len[i] - (c1 ? side * fabsf(m1) : -side);
+            if (lo < hi) continue;
+            mit[i * 2] = mit[i * 2 + 1] = mit[e * 2] = mit[e * 2 + 1] = 0;
+            changed = true;
         }
+    }
+    for (int i = 0; i < sc; i++) {
+        int e = (i + 1) % m;
+        bool c0 = mit[i * 2] || mit[i * 2 + 1], c1 = mit[e * 2] || mit[e * 2 + 1];
+        float k0 = reach[i], k1 = reach[e];
+        float kr0 = c0 ? 4.9f : 0.8f, kr1 = c1 ? 4.9f : 0.8f;   /* rounded past the miter limit, or 77 degrees uncut */
+        int r0 = cui__quarter_in(k0 > kr0 ? ht : 0.0f, 0, 65535), r1 = cui__quarter_in(k1 > kr1 ? ht : 0.0f, 0, 65535);
+        int e0 = cui__quarter_in(k0 > kr0 ? ht : CUI_MAX(k0, 0.0f) * ht + aa * 0.5f, 0, 65535);
+        int e1 = cui__quarter_in(k1 > kr1 ? ht : CUI_MAX(k1, 0.0f) * ht + aa * 0.5f, 0, 65535);
+        cui_instance *in = cui__reserve_instance(ui);
+        in->x0 = (int16_t)q[i * 2]; in->y0 = (int16_t)q[i * 2 + 1]; in->x1 = (int16_t)q[e * 2]; in->y1 = (int16_t)q[e * 2 + 1];
+        in->u0 = (uint16_t)mit[i * 2]; in->v0 = (uint16_t)mit[i * 2 + 1]; in->u1 = (uint16_t)mit[e * 2]; in->v1 = (uint16_t)mit[e * 2 + 1];
+        in->param = (uint16_t)t;
+        in->r_tl = (uint16_t)r0; in->r_tr = (uint16_t)r1; in->r_bl = (uint16_t)e0; in->r_br = (uint16_t)e1;
+        in->mode = CUI_SHADE_LINE; in->shear = 0;
+        in->color_top = in->color_bottom = col; in->border_color = (cui_color){ 0, 0, 0, 0 };
     }
 }
 
@@ -360,9 +522,58 @@ void cui_draw_polygon(cui_ctx *ui, const cui_vec2 *pts, int n, cui_color col) {
     }
 }
 
+static int16_t cui__unit_i16(float v) { return (int16_t)(v * 32767.0f + (v < 0 ? -0.5f : 0.5f)); }
+/* the arc as one record, drawn as the polyline below would be: square ends run on half a pixel */
+static bool cui__arc_record(cui_ctx *ui, cui_vec2 c, float r, float a0, float a1, float thick, cui_color col) {
+    col = cui_color_of(ui, col);
+    if (col.a == 0) return true;
+    cui_xform x = cui__xf(ui);
+    col = cui__xa(col, x.alpha);
+    float s = ui->scale * x.scale, aa = 1.0f, px = thick * s, hw = px * 0.5f;
+    if (hw < 0.5f) { col.a = (uint8_t)(col.a * (px > 0 ? px : 1)); hw = 0.5f; }
+    float cx = c.x * s + x.ox, cy = c.y * s + x.oy, rad = r * s, ht = hw + aa * 0.5f;
+    float lo = CUI_MIN(a0, a1), hi = CUI_MAX(a0, a1), half = (hi - lo) * 0.5f, mid = (lo + hi) * 0.5f;
+    bool closed = hi - lo >= 2 * CUI_PI - 0.001f;
+    float bx0 = cx - rad, by0 = cy - rad, bx1 = cx + rad, by1 = cy + rad;
+    if (!closed) {
+        bx0 = by0 = 1e30f; bx1 = by1 = -1e30f;
+        float ends[2] = { lo, hi };
+        for (int i = 0; i < 2; i++) {
+            float ex = cx + cosf(ends[i]) * rad, ey = cy + sinf(ends[i]) * rad;
+            bx0 = CUI_MIN(bx0, ex); by0 = CUI_MIN(by0, ey); bx1 = CUI_MAX(bx1, ex); by1 = CUI_MAX(by1, ey);
+        }
+        for (float q = ceilf(lo / (CUI_PI * 0.5f)) * (CUI_PI * 0.5f); q <= hi; q += CUI_PI * 0.5f) {
+            float ex = cx + cosf(q) * rad, ey = cy + sinf(q) * rad;
+            bx0 = CUI_MIN(bx0, ex); by0 = CUI_MIN(by0, ey); bx1 = CUI_MAX(bx1, ex); by1 = CUI_MAX(by1, ey);
+        }
+    }
+    float grow = ht + aa + aa * 0.5f;
+    bx0 -= grow; by0 -= grow; bx1 += grow; by1 += grow;
+    if (cui__clip_rejects(ui, bx0, by0, bx1, by1)) return true;
+    int qx0, qy0, qx1, qy1, qcx, qcy, qr, t;
+    if (!(cui__quarter(bx0, -32768, 32767, &qx0) && cui__quarter(by0, -32768, 32767, &qy0) &&
+          cui__quarter(bx1, -32768, 32767, &qx1) && cui__quarter(by1, -32768, 32767, &qy1) &&
+          cui__quarter(cx, -32768, 32767, &qcx) && cui__quarter(cy, -32768, 32767, &qcy) &&
+          cui__quarter(rad, 0, 65535, &qr) && cui__quarter(hw * 2.0f + aa, 1, 65535, &t)))
+        return false;
+    cui__set_texture(ui, 0);
+    cui_instance *in = cui__reserve_instance(ui);
+    in->x0 = (int16_t)qx0; in->y0 = (int16_t)qy0; in->x1 = (int16_t)qx1; in->y1 = (int16_t)qy1;
+    in->u0 = (uint16_t)(int16_t)qcx; in->v0 = (uint16_t)(int16_t)qcy;
+    in->u1 = (uint16_t)cui__unit_i16(cosf(mid)); in->v1 = (uint16_t)cui__unit_i16(sinf(mid));
+    in->r_tl = (uint16_t)qr;
+    in->r_tr = (uint16_t)cui__unit_i16(sinf(half)); in->r_br = (uint16_t)cui__unit_i16(cosf(half));
+    in->r_bl = closed ? 1 : 0;
+    in->param = (uint16_t)t;
+    in->mode = CUI_SHADE_ARC; in->shear = 0;
+    in->color_top = in->color_bottom = col; in->border_color = (cui_color){ 0, 0, 0, 0 };
+    return true;
+}
+
 void cui_draw_arc(cui_ctx *ui, cui_vec2 c, float r, float a0, float a1, float thick, cui_color col) {
     float span = fabsf(a1 - a0);
     if (span <= 0.0001f) return;
+    if (cui__arc_record(ui, c, r, a0, a1, thick, col)) return;   /* a polyline only past a record's range */
     int seg = (int)CUI_CLAMP(span * r * ui->scale / 3.0f, 8, 256);
     cui_vec2 *p = cui__frame_alloc(ui, sizeof(cui_vec2) * (size_t)(seg + 1));
     for (int i = 0; i <= seg; i++) {

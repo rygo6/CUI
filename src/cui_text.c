@@ -1112,10 +1112,7 @@ paint:
             }
             cui_glyph *g = cui__glyph_get(ui, sg->font, sg->id, size * scale, subpx);
             if (g && g->w && gc.a) {
-                float iw = 1.0f / ui->atlas_w, ih = 1.0f / ui->atlas_h;
-                float qx = fl + g->x0, qy = gy + g->y0;
-                cui__draw_glyph_quad(ui, qx, qy, qx + g->w, qy + g->h,
-                    g->ax * iw, g->ay * ih, (g->ax + g->w) * iw, (g->ay + g->h) * ih, gc);
+                cui__draw_glyph(ui, fl + g->x0, gy + g->y0, g, gc);
             }
         }
     }
@@ -1144,7 +1141,6 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
     float baseline = y + base->ascent * size;
     if (base->is_icon) baseline = y + size;
     float by_px = roundf(baseline * s);
-    float inv_w = 1.0f / (float)ui->atlas_w, inv_h = 1.0f / (float)ui->atlas_h;
     cui__glyph_iter it;
     cui__iter_init(&it, ui, font, size, text, len, tabular);
     while (cui__iter_next(&it)) {
@@ -1174,9 +1170,7 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
         }
         cui_glyph *g = cui__glyph_get(ui, it.gfont, it.gi, gs_px, subpx);
         if (!g || !g->w) continue;
-        float qx0 = fl + g->x0, qy0 = gy + g->y0;
-        cui__draw_glyph_quad(ui, qx0, qy0, qx0 + g->w, qy0 + g->h,
-                             g->ax * inv_w, g->ay * inv_h, (g->ax + g->w) * inv_w, (g->ay + g->h) * inv_h, gc);
+        cui__draw_glyph(ui, fl + g->x0, gy + g->y0, g, gc);
     }
 }
 

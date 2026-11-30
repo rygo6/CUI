@@ -72,7 +72,7 @@ EXPORT(content_theme) int content_theme(int i) { return web_content_theme(i); }
 
 /* ---- instances ---- */
 static void warm_up(web_inst *in) {
-    int n = web_content_warmup(in->content);
+    int n = CUI_MAX(web_content_warmup(in->content), 1);   /* an app too: the first paint needs a frame */
     cui_input_mouse_leave(in->ui);
     for (int f = 0; f < n; f++) {
         web_content_input(in->content, in->ui, -(f + 1));
@@ -212,11 +212,15 @@ EXPORT(web_sizeof_vertex) int web_sizeof_vertex(void) { return (int)sizeof(cui_v
 EXPORT(web_sizeof_cmd) int web_sizeof_cmd(void) { return (int)sizeof(cui_draw_cmd); }
 EXPORT(web_offsetof_cmd_texture) int web_offsetof_cmd_texture(void) { return (int)offsetof(cui_draw_cmd, texture); }
 EXPORT(web_offsetof_cmd_index) int web_offsetof_cmd_index(void) { return (int)offsetof(cui_draw_cmd, index_offset); }
+EXPORT(web_offsetof_cmd_instance) int web_offsetof_cmd_instance(void) { return (int)offsetof(cui_draw_cmd, instance_offset); }
+EXPORT(web_sizeof_instance) int web_sizeof_instance(void) { return (int)sizeof(cui_instance); }
 EXPORT(inst_draw_data) const cui_draw_data *inst_draw_data(web_inst *in) { return cui_get_draw_data(in->ui); }
 EXPORT(dd_vertices) const void *dd_vertices(const cui_draw_data *d) { return d->vertices; }
 EXPORT(dd_vertex_count) int dd_vertex_count(const cui_draw_data *d) { return d->vertex_count; }
 EXPORT(dd_indices) const void *dd_indices(const cui_draw_data *d) { return d->indices; }
 EXPORT(dd_index_count) int dd_index_count(const cui_draw_data *d) { return d->index_count; }
+EXPORT(dd_instances) const void *dd_instances(const cui_draw_data *d) { return d->instances; }
+EXPORT(dd_instance_count) int dd_instance_count(const cui_draw_data *d) { return d->instance_count; }
 EXPORT(dd_commands) const void *dd_commands(const cui_draw_data *d) { return d->commands; }
 EXPORT(dd_command_count) int dd_command_count(const cui_draw_data *d) { return d->command_count; }
 EXPORT(dd_width) int dd_width(const cui_draw_data *d) { return d->width_px; }

@@ -198,14 +198,18 @@ typedef struct cui_draw_list {
     cui_vertex *vtx; int vtx_count, vtx_cap;
     uint32_t *idx; int idx_count, idx_cap;
     cui_draw_cmd *cmd; int cmd_count, cmd_cap;
+    cui_instance *inst; int inst_count, inst_cap;
     cui_rect clip_stack[64]; int clip_depth;
     cui_xform xform_stack[32]; int xform_depth;
     cui_texture cur_tex;
+    float shear;        /* not 0: quads lean right by this share of their height above shear_base */
+    float shear_base;   /* the line the lean is measured from, y in pixels */
 } cui_draw_list;
 
 void cui__draw_reset(cui_ctx *ui);
 void cui__push_xform(cui_ctx *ui, float scale, float ox, float oy, float alpha, float tx, float ty);
 void cui__pop_xform(cui_ctx *ui);
+void cui__draw_glyph(cui_ctx *ui, float x, float y, const cui_glyph *g, cui_color c);   /* a glyph of the atlas */
 void cui__draw_glyph_quad(cui_ctx *ui, float x0, float y0, float x1, float y1,
                           float u0, float v0, float u1, float v1, cui_color c);
 void cui__draw_check(cui_ctx *ui, cui_rect r, float t, float thickness, cui_color c);
