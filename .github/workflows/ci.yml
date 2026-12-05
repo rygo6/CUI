@@ -82,7 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Vulkan renderer, packages: libvulkan-dev, flags: -DCUI_VULKAN=ON, targets: cui cui_gpu_bench }
+          - { name: Vulkan renderer, packages: libvulkan-dev, flags: -DCUI_VULKAN=ON, targets: cui cui_gpu_bench_full cui_gpu_bench_animators cui_gpu_bench_mixed }
           - { name: Wayland platform, packages: libwayland-dev libxkbcommon-dev wayland-protocols, flags: -DCUI_PLATFORM=wayland, targets: cui }
           - { name: Wayland platform with Vulkan, packages: libwayland-dev libxkbcommon-dev wayland-protocols libvulkan-dev, flags: -DCUI_PLATFORM=wayland -DCUI_VULKAN=ON, targets: cui }
     steps:

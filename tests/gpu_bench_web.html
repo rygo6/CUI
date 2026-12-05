@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><title>CUI GPU bench</title>
+<!-- A renderer bench in the browser (tests/gpu_bench_web.c): copy beside web/site/js, open with ?bench=animators|mixed|full.
+     Posts {event: "start"} when the script begins and {event: "done", ...} when it ends to /result, for a sampler outside. -->
+<body style="margin:0;background:#888"><div id="box"></div>
+<script type="module">
+import { Preview, settings } from './js/preview.js';
+const q = new URLSearchParams(location.search);
+const bench = q.get('bench') || 'full', kind = { animators: 0, mixed: 1, full: 2 }[bench];
+const post = (o) => fetch('/result', { method: 'POST', body: JSON.stringify({ bench, ...o }) }).catch(() => {});
+window.addEventListener('error', (e) => post({ event: 'error', message: String(e.message) }));
+window.addEventListener('unhandledrejection', (e) => post({ event: 'error', message: String(e.reason) }));
+settings.pixelRatio = 1;
+const p = new Preview({ module: 'gpu_bench_web', width: 1240, height: 820, fill: false });
+document.getElementById('box').append(p.el);
+await p.start();
+p.step = () => false;   // the page's shared loop leaves it alone: only this loop builds and draws
+const x = p.mod.exports, inst = p.inst, canvas = p.canvas, gl = p.gl.gl;
+x.bench_kind(kind);
+let started = 0, sum = 0, max = 0, drawn = 0, due = 0;
+function frame(now) {
+  if (now < due - 2) { requestAnimationFrame(frame); return; }   // 60 frames a second, as the native benches, on any display
+  due = Math.max(due + 1000 / 60, now);
+  const a = performance.now();
+  x.inst_frame(inst, 1 / 60, 0);
+  if (p.gl.draw(p.mod, inst) !== false) drawn++;
+  const want = x.web_app_wanted_size();
+  if (want) {
+    const w = want >>> 16, h = want & 65535;
+    x.inst_resize(inst, w, h, 1);
+    canvas.width = w; canvas.height = h;
+    canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+  }
+  const ms = performance.now() - a;
+  if (!started && x.bench_timing()) { started = now; drawn = 0; post({ event: 'start' }); }
+  else if (started) { sum += ms; if (ms > max) max = ms; }
+  if (x.bench_done()) {
+    const frames = x.bench_frames(), info = gl.getExtension('WEBGL_debug_renderer_info');
+    post({ event: 'done', frames, drawn, seconds: (now - started) / 1000, frame_ms: sum / frames, max_ms: max, ua: navigator.userAgent,
+           gpu: gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) });
+    document.title = 'done';
+    return;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>

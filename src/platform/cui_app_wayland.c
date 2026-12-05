@@ -53,6 +53,8 @@ typedef void *cui__egl_display, *cui__egl_config, *cui__egl_context, *cui__egl_s
 #define EGL_OPENGL_ES_API_ 0x30A0
 #define EGL_OPENGL_API_ 0x30A2
 #define EGL_PLATFORM_WAYLAND_ 0x31D8
+#define EGL_EXTENSIONS_ 0x3055
+#define EGL_BUFFER_AGE_EXT_ 0x313D
 
 typedef struct cui__egl {
     void *lib;
@@ -63,8 +65,10 @@ typedef struct cui__egl {
     unsigned (*ChooseConfig)(cui__egl_display, const int *attrs, cui__egl_config *out, int cap, int *count);
     cui__egl_context (*CreateContext)(cui__egl_display, cui__egl_config, cui__egl_context share, const int *attrs);
     cui__egl_surface (*CreateWindowSurface)(cui__egl_display, cui__egl_config, void *window, const int *attrs);
+    const char *(*QueryString)(cui__egl_display, int name);
     unsigned (*MakeCurrent)(cui__egl_display, cui__egl_surface draw, cui__egl_surface read, cui__egl_context);
     unsigned (*SwapBuffers)(cui__egl_display, cui__egl_surface);
+    unsigned (*QuerySurface)(cui__egl_display, cui__egl_surface, int attribute, int *value);
     unsigned (*SwapInterval)(cui__egl_display, int interval);
     unsigned (*DestroySurface)(cui__egl_display, cui__egl_surface);
     unsigned (*DestroyContext)(cui__egl_display, cui__egl_context);
@@ -72,12 +76,15 @@ typedef struct cui__egl {
     void *(*GetProcAddress)(const char *name);
     cui__egl_display display;
     cui__egl_config config;
+    cui__egl_config layer_config;   /* with alpha, for the surfaces (cui_box.surface) */
     cui__egl_context context;
     cui__egl_surface surface;
+    bool es;
 } cui__egl;
 
 #define CUI__WL_BAR 30          /* built-in title bar: height, and the width of a button, in points */
 #define CUI__WL_BORDER 8        /* invisible border to resize by, outside the window */
+#define CUI__WL_DRAG_STILL 0.25 /* seconds without a configure after which a drag has ended */
 #define CUI__WL_CORNER 20       /* this near a border's end, the corner is dragged */
 #define CUI__WL_OUTPUTS 8
 
@@ -97,6 +104,17 @@ typedef struct cui__wl_output {
     int scale, refresh_mhz;
     bool entered;               /* the window is on it */
 } cui__wl_output;
+
+/* the surfaces (cui_box.surface): each a subsurface over the content, its picture its own size */
+typedef struct cui__wl_zone {
+    struct wl_surface *surface;
+    struct wl_subsurface *sub;
+    struct wp_viewport *viewport;
+    struct wl_egl_window *window;
+    cui__egl_surface egl;
+    int x, y, w, h, order;   /* pixels from the window's top left */
+    bool live;          /* it holds a picture */
+} cui__wl_zone;
 
 typedef struct cui__wl {
     cui_app *app;
@@ -139,6 +157,8 @@ typedef struct cui__wl {
     int pending_w, pending_h;       /* xdg_toplevel.configure, until xdg_surface.configure */
     bool pending_maximized, pending_fullscreen, pending_tiled, pending_activated;
     bool configured, maximized, fullscreen, tiled, minimized;
+    bool pending_resizing, resizing;   /* xdg_toplevel's resizing state: a drag resize */
+    double resized_at;              /* the last configure of a drag resize */
     bool server_decoration;         /* the compositor draws the title bar */
     unsigned events;                /* counts the compositor's events that are news for the app (cui__wl_pump) */
 
@@ -155,6 +175,9 @@ typedef struct cui__wl {
     cui__wl_shm_buffer clear_pixel;           /* one transparent pixel, stretched over each border */
     int bar_pressed;                          /* button held down on the bar: 1 close, 2 maximize, 3 minimize */
     double bar_click_time;
+
+    cui__wl_zone zone[CUI_SURFACES];
+    bool zones_failed;      /* the driver would not draw to them: the frame is drawn as one list */
 
     /* pointer */
     cui__wl_over over;
@@ -1095,12 +1118,13 @@ static void cui__wl_toplevel_configure(void *data, struct xdg_toplevel *t, int32
     w->events++;
     (void)t;
     w->pending_w = width; w->pending_h = height;
-    w->pending_maximized = w->pending_fullscreen = w->pending_tiled = w->pending_activated = false;
+    w->pending_maximized = w->pending_fullscreen = w->pending_tiled = w->pending_activated = w->pending_resizing = false;
     const uint32_t *state;
     wl_array_for_each(state, states) {
         if (*state == XDG_TOPLEVEL_STATE_MAXIMIZED) w->pending_maximized = true;
         else if (*state == XDG_TOPLEVEL_STATE_ACTIVATED) w->pending_activated = true;
         else if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN) w->pending_fullscreen = true;
+        else if (*state == XDG_TOPLEVEL_STATE_RESIZING) w->pending_resizing = true;
         else if (*state >= XDG_TOPLEVEL_STATE_TILED_LEFT && *state <= XDG_TOPLEVEL_STATE_TILED_BOTTOM) w->pending_tiled = true;
     }
 }
@@ -1118,6 +1142,8 @@ static void cui__wl_xdg_surface_configure(void *data, struct xdg_surface *xs, ui
     cui__wl *w = data;
     w->events++;
     w->maximized = w->pending_maximized; w->fullscreen = w->pending_fullscreen; w->tiled = w->pending_tiled;
+    w->resizing = w->pending_resizing;
+    if (w->resizing) w->resized_at = cui__plat_now();   /* GNOME 50 sends no configure as a drag ends */
     /* a compositor configures a window as it minimizes it too (it is no longer the active one):
      * the window is back when it is the active one again */
     if (w->pending_activated) w->minimized = false;
@@ -1383,6 +1409,14 @@ void cui__plat_shutdown(cui_app *app) {
 
 /* ---- OpenGL ---- */
 
+static int cui__wl_gl_buffer_age(cui_app *app) {
+    cui__wl *w = cui__wl_of(app);
+    cui__egl *e = &w->egl;
+    int age = 0;
+    if (!e->surface || !w->shown) return 0;   /* (never swapped: its frames are not history) */
+    return e->QuerySurface(e->display, e->surface, EGL_BUFFER_AGE_EXT_, &age) ? age : -1;
+}
+
 static bool cui__wl_egl_load(cui__egl *e) {
     if (!e->lib) e->lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (!e->lib) e->lib = dlopen("libEGL.so", RTLD_NOW | RTLD_GLOBAL);
@@ -1390,7 +1424,7 @@ static bool cui__wl_egl_load(cui__egl *e) {
 #define CUI__EGL(name) (*(void **)&e->name = dlsym(e->lib, "egl" #name))
     CUI__EGL(GetDisplay); CUI__EGL(GetPlatformDisplay); CUI__EGL(Initialize); CUI__EGL(BindAPI); CUI__EGL(ChooseConfig);
     CUI__EGL(CreateContext); CUI__EGL(CreateWindowSurface); CUI__EGL(MakeCurrent); CUI__EGL(SwapBuffers); CUI__EGL(SwapInterval);
-    CUI__EGL(DestroySurface); CUI__EGL(DestroyContext); CUI__EGL(Terminate); CUI__EGL(GetProcAddress);
+    CUI__EGL(DestroySurface); CUI__EGL(DestroyContext); CUI__EGL(Terminate); CUI__EGL(GetProcAddress); CUI__EGL(QueryString); CUI__EGL(QuerySurface);
 #undef CUI__EGL
     return e->GetDisplay && e->Initialize && e->BindAPI && e->ChooseConfig && e->CreateContext && e->CreateWindowSurface &&
            e->MakeCurrent && e->SwapBuffers && e->SwapInterval && e->DestroySurface && e->DestroyContext && e->Terminate &&
@@ -1410,9 +1444,13 @@ static bool cui__wl_egl_context(cui__wl *w, bool es) {
         int gl[] = { EGL_CONTEXT_MAJOR_VERSION_, 3, EGL_CONTEXT_MINOR_VERSION_, 3,
                      EGL_CONTEXT_OPENGL_PROFILE_MASK_, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_, EGL_NONE_ };
         int gles[] = { EGL_CONTEXT_MAJOR_VERSION_, 3, EGL_NONE_ };
-        e->context = e->CreateContext(e->display, e->config, NULL, es ? gles : gl);
+        /* tied to no config where the driver allows: the surfaces have alpha and so another config */
+        const char *ext = e->QueryString ? e->QueryString(e->display, EGL_EXTENSIONS_) : NULL;
+        bool free_config = ext && strstr(ext, "EGL_KHR_no_config_context");
+        e->context = e->CreateContext(e->display, free_config ? NULL : e->config, NULL, es ? gles : gl);
     }
     if (!e->context) return false;
+    e->es = es;
     e->surface = e->CreateWindowSurface(e->display, e->config, w->egl_window, NULL);
     if (!e->surface || !e->MakeCurrent(e->display, e->surface, e->surface, e->context)) {
         if (e->surface) e->DestroySurface(e->display, e->surface);
@@ -1444,6 +1482,8 @@ bool cui__plat_gl_create(cui_app *app, bool vsync) {
      * window is hidden. cui__plat_gl_swap paces by the surface's frame callbacks instead. */
     e->SwapInterval(e->display, 0);
     cui__wl_gl = e;
+    const char *ext = e->QueryString ? e->QueryString(e->display, EGL_EXTENSIONS_) : NULL;
+    app->gl_buffer_age = ext && strstr(ext, "EGL_EXT_buffer_age") && e->QuerySurface ? cui__wl_gl_buffer_age : NULL;
     return true;
 }
 
@@ -1453,8 +1493,22 @@ void *cui__plat_gl_proc(const char *name) {
     return p;
 }
 
+static void cui__wl_zones_free(cui__wl *w) {
+    for (int i = 0; i < CUI_SURFACES; i++) {
+        if (w->zone[i].egl && w->egl.display) w->egl.DestroySurface(w->egl.display, w->zone[i].egl);
+        if (w->zone[i].window) wl_egl_window_destroy(w->zone[i].window);
+        if (w->zone[i].viewport) wp_viewport_destroy(w->zone[i].viewport);
+        if (w->zone[i].sub) wl_subsurface_destroy(w->zone[i].sub);
+        if (w->zone[i].surface) wl_surface_destroy(w->zone[i].surface);
+        memset(&w->zone[i], 0, sizeof w->zone[i]);
+    }
+}
+
 void cui__plat_gl_release(cui_app *app) {
     cui__wl *w = cui__wl_of(app);
+    app->gl_buffer_age = NULL;
+    if (w->egl.display) w->egl.MakeCurrent(w->egl.display, NULL, NULL, NULL);
+    cui__wl_zones_free(w);
     cui__wl_egl_close(&w->egl);
     if (w->egl_window) wl_egl_window_destroy(w->egl_window);
     w->egl_window = NULL;
@@ -1481,7 +1535,7 @@ bool cui__plat_gpu_frame(cui_app *app, int width, int height) {
     cui__wl *w = cui__wl_of(app);
     if (!w->shown) return false;
     double start = cui__plat_now();
-    bool unpaced = app->desc.no_vsync || !w->gpu_seen;   /* until a callback came, none may come */
+    bool unpaced = app->desc.no_vsync || w->unpaced || !w->gpu_seen;   /* until a callback came, none may come */
     while (w->frame && app->running && !unpaced) {
         double left = 0.25 - (cui__plat_now() - start);
         if (left <= 0) break;
@@ -1636,3 +1690,126 @@ void cui__plat_placement(cui_app *app, cui_window_placement *out) {
     out->state = w->maximized ? CUI_WINDOW_MAXIMIZED : CUI_WINDOW_NORMAL;
 }
 
+/* ---- surfaces as subsurfaces ---- */
+
+/* A zone's place and order; they apply on the window's next commit. */
+static void cui__wl_zone_place(cui__wl *w, int slot) {
+    cui__wl_zone *z = &w->zone[slot];
+    wl_subsurface_set_position(z->sub, z->x * 120 / w->scale120, z->y * 120 / w->scale120);
+    /* each above those of lower order, whatever order they were made in */
+    int sorted[CUI_SURFACES], n = 0;
+    for (int i = 0; i < CUI_SURFACES; i++) {
+        if (!w->zone[i].sub || !w->zone[i].live) continue;
+        int k = n++;
+        while (k > 0 && w->zone[sorted[k - 1]].order > w->zone[i].order) { sorted[k] = sorted[k - 1]; k--; }
+        sorted[k] = i;
+    }
+    struct wl_surface *below = w->surface;
+    for (int k = 0; k < n; k++) {
+        wl_subsurface_place_above(w->zone[sorted[k]].sub, below);
+        below = w->zone[sorted[k]].surface;
+    }
+}
+
+static void cui__wl_zone_make(cui__wl *w, cui__wl_zone *z) {
+    z->surface = cui__wl_child(w, &z->sub, &z->viewport);
+    struct wl_region *none = wl_compositor_create_region(w->compositor);   /* the pointer goes through to the window */
+    wl_surface_set_input_region(z->surface, none);
+    wl_region_destroy(none);
+}
+
+static void cui__wl_zone_size(cui__wl *w, cui__wl_zone *z, int fb_w, int fb_h) {
+    wl_surface_set_buffer_scale(z->surface, 1);
+    wp_viewport_set_source(z->viewport, 0, 0, wl_fixed_from_int(fb_w), wl_fixed_from_int(fb_h));
+    wp_viewport_set_destination(z->viewport, CUI_MAX(1, fb_w * 120 / w->scale120), CUI_MAX(1, fb_h * 120 / w->scale120));
+}
+
+bool cui__plat_live_resize(cui_app *app) {
+    cui__wl *w = cui__wl_of(app);
+    return w->resizing && cui__plat_now() - w->resized_at < CUI__WL_DRAG_STILL;
+}
+
+/* A slot's subsurface for a renderer that draws its own pictures (Vulkan); NULL: none to be had. */
+void *cui__plat_gpu_surface(cui_app *app, int slot, int x, int y, int fb_w, int fb_h, int order) {
+    cui__wl *w = cui__wl_of(app);
+    if (!w->subcompositor || !w->viewporter || slot < 0 || slot >= CUI_SURFACES || fb_w < 1 || fb_h < 1) return NULL;
+    cui__wl_zone *z = &w->zone[slot];
+    if (!z->surface) {
+        cui__wl_zone_make(w, z);
+        z->x = z->y = z->order = -1;
+    }
+    if (!z->viewport) return NULL;   /* (the renderer's buffers are larger than the surface: the viewport crops) */
+    cui__wl_zone_size(w, z, fb_w, fb_h);
+    bool moved = !z->live || z->x != x || z->y != y || z->order != order;
+    z->x = x; z->y = y; z->w = fb_w; z->h = fb_h; z->order = order;
+    z->live = true;
+    if (moved) { cui__wl_zone_place(w, slot); wl_surface_commit(w->surface); }
+    return z->surface;
+}
+
+bool cui__plat_surface_begin(cui_app *app, int slot, int x, int y, int fb_w, int fb_h, int order) {
+    cui__wl *w = cui__wl_of(app);
+    cui__egl *e = &w->egl;
+    if (w->zones_failed || !e->context || !w->subcompositor || slot < 0 || slot >= CUI_SURFACES || fb_w < 1 || fb_h < 1) return false;
+    if (!e->layer_config) {
+        int attrs[] = { EGL_SURFACE_TYPE_, EGL_WINDOW_BIT_, EGL_RENDERABLE_TYPE_, e->es ? EGL_OPENGL_ES3_BIT_ : EGL_OPENGL_BIT_,
+                        EGL_RED_SIZE_, 8, EGL_GREEN_SIZE_, 8, EGL_BLUE_SIZE_, 8, EGL_ALPHA_SIZE_, 8, EGL_NONE_ };
+        int count = 0;
+        if (!e->ChooseConfig(e->display, attrs, &e->layer_config, 1, &count) || count < 1) { e->layer_config = NULL; w->zones_failed = true; return false; }
+    }
+    cui__wl_zone *z = &w->zone[slot];
+    if (!z->surface) {
+        cui__wl_zone_make(w, z);
+        z->window = wl_egl_window_create(z->surface, fb_w, fb_h);
+        z->egl = z->window ? e->CreateWindowSurface(e->display, e->layer_config, z->window, NULL) : NULL;
+        z->w = fb_w; z->h = fb_h;
+        z->x = z->y = z->order = -1;
+    }
+    if (z->egl && (z->w != fb_w || z->h != fb_h)) {
+        wl_egl_window_resize(z->window, fb_w, fb_h, 0, 0);
+        z->w = fb_w; z->h = fb_h;
+    }
+    if (!z->egl || !e->MakeCurrent(e->display, z->egl, z->egl, e->context)) {
+        /* (a driver that ties a context to its config: no surface with alpha for it) */
+        e->MakeCurrent(e->display, e->surface, e->surface, e->context);
+        cui__wl_zones_free(w);
+        w->zones_failed = true;
+        return false;
+    }
+    e->SwapInterval(e->display, 0);
+    if (!z->viewport) return false;
+    cui__wl_zone_size(w, z, fb_w, fb_h);
+    bool moved = !z->live || z->x != x || z->y != y || z->order != order;
+    z->x = x; z->y = y; z->order = order;
+    z->live = true;
+    if (moved) cui__wl_zone_place(w, slot);
+    return true;
+}
+
+void cui__plat_surface_end(cui_app *app, int slot) {
+    cui__wl *w = cui__wl_of(app);
+    cui__egl *e = &w->egl;
+    cui__wl_zone *z = &w->zone[slot];
+    if (!z->egl) return;
+    e->SwapBuffers(e->display, z->egl);
+    wl_surface_commit(w->surface);   /* place and order apply on the window's commit */
+    e->MakeCurrent(e->display, e->surface, e->surface, e->context);
+}
+
+void cui__plat_surface_move(cui_app *app, int slot, int x, int y, int order) {
+    cui__wl *w = cui__wl_of(app);
+    cui__wl_zone *z = &w->zone[slot];
+    if (!z->sub || !z->live) return;
+    z->x = x; z->y = y; z->order = order;
+    cui__wl_zone_place(w, slot);
+    wl_surface_commit(w->surface);
+}
+
+void cui__plat_surface_hide(cui_app *app, int slot) {
+    cui__wl *w = cui__wl_of(app);
+    cui__wl_zone *z = &w->zone[slot];
+    if (!z->surface) return;
+    z->live = false;
+    wl_surface_attach(z->surface, NULL, 0, 0);
+    wl_surface_commit(z->surface);
+}

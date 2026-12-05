@@ -253,6 +253,8 @@ static void cui__mac_wake(void) {
     cui_request_redraw(self.app->ui);
     if (self.window.inLiveResize) cui__app_live_frame(self.app);
 }
+- (void)windowWillStartLiveResize:(NSNotification *)n { (void)n; self.app->live_resize = true; }
+- (void)windowDidEndLiveResize:(NSNotification *)n { (void)n; self.app->live_resize = false; cui_request_redraw(self.app->ui); }
 - (void)windowDidChangeBackingProperties:(NSNotification *)n { (void)n; if (self.gl) [self.gl update]; cui_request_redraw(self.app->ui); }
 - (void)windowDidBecomeKey:(NSNotification *)n { (void)n; cui_input_focus(self.app->ui, true); }
 - (void)windowDidResignKey:(NSNotification *)n { (void)n; cui_input_focus(self.app->ui, false); }
@@ -550,3 +552,5 @@ void cui__plat_maximize(cui_app *app) {
     if (!p.window.isZoomed)
         [p.window zoom:nil];
 }
+
+CUI__PLAT_NO_SURFACES

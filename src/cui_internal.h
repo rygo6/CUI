@@ -213,6 +213,23 @@ cui_font cui__resolve_font(cui_ctx *ui, cui_font f);
 /* ---- draw list ---- */
 typedef struct cui_xform { float scale, ox, oy, alpha, tx, ty; } cui_xform;
 
+/* The arrays of the window's draw list, or of one surface's, while another is being drawn into. */
+typedef struct cui_draw_buf {
+    cui_vertex *vtx; int vtx_count, vtx_cap;
+    uint32_t *idx; int idx_count, idx_cap;
+    cui_draw_cmd *cmd; int cmd_count, cmd_cap;
+    cui_instance *inst; int inst_count, inst_cap;
+} cui_draw_buf;
+
+/* A zone of the window drawn into a list of its own (cui_box.surface, cui_surface_begin). */
+typedef struct cui__surface {
+    cui_id id;          /* 0: the slot is free */
+    cui_id base;        /* the id it was begun with; differs from id for a repeat within a frame */
+    int x, y, w, h;     /* pixels, from the window's top left */
+    int order;          /* among this frame's surfaces: later ones lie over earlier ones */
+    bool used;          /* drawn into this frame */
+} cui__surface;
+
 typedef struct cui_draw_list {
     cui_vertex *vtx; int vtx_count, vtx_cap;
     uint32_t *idx; int idx_count, idx_cap;
@@ -228,6 +245,12 @@ typedef struct cui_draw_list {
 } cui_draw_list;
 
 void cui__draw_reset(cui_ctx *ui);
+void cui__draw_finish(cui_ctx *ui);   /* fills draw_data and surf_data */
+/* What is drawn until cui__surface_pop goes into the surface `id`, which covers r (points). */
+void cui__surface_push(cui_ctx *ui, cui_id id, cui_rect r);
+void cui__surface_pop(cui_ctx *ui);
+const cui_draw_data *cui__draw_data_merged(cui_ctx *ui);
+void cui__draw_free(cui_ctx *ui);
 void cui__push_xform(cui_ctx *ui, float scale, float ox, float oy, float alpha, float tx, float ty);
 void cui__pop_xform(cui_ctx *ui);
 /* A length in a record: 64ths of a pixel below 512 pixels, quarters past it. */
@@ -343,6 +366,7 @@ typedef struct cui_node {
     float opacity;
     float scale;              /* transform around center, 1 = none */
     float tx, ty;             /* translation */
+    bool surface;             /* drawn with its contents into a surface of its own (cui_box) */
 
     /* custom paint */
     cui__paint_fn paint;
@@ -693,6 +717,14 @@ struct cui_ctx {
     /* drawing */
     cui_draw_list dl;
     cui_draw_data draw_data;
+    cui_draw_data merged_data;   /* window and surface lists in one (cui__draw_data_merged) */
+    cui_draw_buf flat;                       /* merged_data's arrays when there are surfaces */
+    cui_draw_buf dbufs[1 + CUI_SURFACES];    /* idle lists: 0 the window's, 1 + slot a surface's */
+    int dbuf, surf_order;                    /* the current list; surfaces begun this frame */
+    int dbuf_stack[8]; int dbuf_depth;
+    cui__surface surf[CUI_SURFACES];
+    cui_draw_data surf_data[CUI_SURFACES];   /* each surface's shapes from its own corner */
+    bool flat_stale;                         /* merged_data is not yet made for this frame */
 
     /* widgets */
     cui_popup popups[32]; int popup_count;

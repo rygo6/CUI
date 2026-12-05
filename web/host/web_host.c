@@ -33,6 +33,10 @@ typedef struct web_inst {
     int vertex_count, index_count;
     float caret[4];        /* the focused text field's caret (x, y, w, h in points), for the page's IME anchor */
     bool caret_live;       /* a text field reported it in the latest frame */
+    cui_damage *damage;    /* what each frame changes, for the page's WebGL2 renderer */
+    cui_rect boxes[CUI_DAMAGE_BOXES];
+    const cui_draw_data *cut;
+    int box_count;
 } web_inst;
 
 /* ---- clipboard: the page keeps this copy current on paste ---- */
@@ -113,6 +117,7 @@ EXPORT(inst_free) void inst_free(web_inst *in) {
     if (!in) return;
     cui_destroy(in->ui);
     if (in->sw) cui_sw_destroy(in->sw);
+    if (in->damage) cui_damage_destroy(in->damage);
     free(in->px);
     free(in);
 }
@@ -215,6 +220,26 @@ EXPORT(web_offsetof_cmd_index) int web_offsetof_cmd_index(void) { return (int)of
 EXPORT(web_offsetof_cmd_instance) int web_offsetof_cmd_instance(void) { return (int)offsetof(cui_draw_cmd, instance_offset); }
 EXPORT(web_sizeof_instance) int web_sizeof_instance(void) { return (int)sizeof(cui_instance); }
 EXPORT(inst_draw_data) const cui_draw_data *inst_draw_data(web_inst *in) { return cui_get_draw_data(in->ui); }
+/* What the WebGL2 renderer draws of the last built frame into a canvas that keeps its picture.
+ * 0: nothing. 1: inst_damage_data, after clearing the inst_damage_box boxes. 2: all of it. */
+EXPORT(inst_damage) int inst_damage(web_inst *in, int lost) {
+    if (!in->damage && !(in->damage = cui_damage_create())) return 2;
+    const cui_draw_data *dd = cui_get_draw_data(in->ui);
+    cui_rect rect;
+    bool full = false;
+    if (lost) cui_damage_reset(in->damage);
+    if (!cui_damage_track(in->damage, dd, &rect, &full)) return 0;
+    in->box_count = full || cui_damage_direct(in->damage) ? -1 : cui_damage_boxes(in->damage, in->boxes, CUI_DAMAGE_BOXES);
+    if (in->box_count <= 0) return 2;
+    float area = 0;
+    for (int i = 0; i < in->box_count; i++) area += in->boxes[i].w * in->boxes[i].h;
+    if (area >= 0.6f * (float)dd->width_px * (float)dd->height_px) return 2;   /* most of it: a clear costs less */
+    in->cut = cui_damage_clip_rects(in->damage, dd, in->boxes, in->box_count);
+    return in->cut ? 1 : 2;
+}
+EXPORT(inst_damage_data) const cui_draw_data *inst_damage_data(web_inst *in) { return in->cut; }
+EXPORT(inst_damage_count) int inst_damage_count(web_inst *in) { return in->box_count; }
+EXPORT(inst_damage_box) const float *inst_damage_box(web_inst *in, int i) { return &in->boxes[i].x; }
 EXPORT(dd_vertices) const void *dd_vertices(const cui_draw_data *d) { return d->vertices; }
 EXPORT(dd_vertex_count) int dd_vertex_count(const cui_draw_data *d) { return d->vertex_count; }
 EXPORT(dd_indices) const void *dd_indices(const cui_draw_data *d) { return d->indices; }

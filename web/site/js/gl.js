@@ -183,11 +183,14 @@ void main() {
 export class GLRenderer {
   constructor(canvas) {
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false,
-                                             premultipliedAlpha: true, preserveDrawingBuffer: false });
+                                             premultipliedAlpha: true, preserveDrawingBuffer: true });   // kept, so a frame draws only what changed
     if (!gl) throw new Error('WebGL2 is not available');
     this.gl = gl;
     this.textures = new Map();
     this.nextTex = 1;
+    this.lost = true;   // the canvas holds no frame yet
+    this.drawnW = 0; this.drawnH = 0;
+    canvas.addEventListener('webglcontextrestored', () => { this.lost = true; });
     const sh = (type, src) => {
       const s = gl.createShader(type);
       gl.shaderSource(s, src); gl.compileShader(s);
@@ -270,20 +273,36 @@ export class GLRenderer {
     if (e) { this.gl.deleteTexture(e.t); this.textures.delete(id); }
   }
 
-  // draws the instance's current cui_draw_data
-  draw(mod, inst) {
-    const x = mod.exports, gl = this.gl, buf = mod.memory().buffer;
-    const dd = x.inst_draw_data(inst);
-    const W = x.dd_width(dd), H = x.dd_height(dd);
+  // Draws what the instance's current cui_draw_data changes against the frame the canvas holds
+  // (all of it when whole is set or the module has no damage tracking). False: nothing was drawn.
+  draw(mod, inst, whole) {
+    const x = mod.exports, gl = this.gl;
+    const full = x.inst_draw_data(inst);
+    const W = x.dd_width(full), H = x.dd_height(full);
+    if (W !== this.drawnW || H !== this.drawnH || gl.canvas.width !== W || gl.canvas.height !== H) this.lost = true;   // a canvas given a new size is cleared
+    const did = x.inst_damage ? x.inst_damage(inst, whole || this.lost ? 1 : 0) : 2;
+    if (!did) return false;
+    this.lost = false; this.drawnW = W; this.drawnH = H;
+    const buf = mod.memory().buffer;   // after the tracker, which may have grown the memory
+    const dd = did === 1 ? x.inst_damage_data(inst) : full;
     if (x.web_sizeof_vertex() !== 64) throw new Error('cui_vertex layout changed');
     if (x.web_sizeof_instance() !== 40) throw new Error('cui_instance layout changed');
     const cs = x.web_sizeof_cmd(), ot = x.web_offsetof_cmd_texture(), oi = x.web_offsetof_cmd_index(), on = x.web_offsetof_cmd_instance();
     gl.viewport(0, 0, W, H);
     const cc = x.dd_clear(dd);
     gl.clearColor((cc & 255) / 255, ((cc >> 8) & 255) / 255, ((cc >> 16) & 255) / 255, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (did === 1) {
+      const f32 = new Float32Array(buf);
+      gl.enable(gl.SCISSOR_TEST);
+      for (let i = 0, n = x.inst_damage_count(inst); i < n; i++) {
+        const b = x.inst_damage_box(inst, i) >> 2;
+        gl.scissor(f32[b], H - (f32[b + 1] + f32[b + 3]), f32[b + 2], f32[b + 3]);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      gl.disable(gl.SCISSOR_TEST);
+    } else gl.clear(gl.COLOR_BUFFER_BIT);
     const ic = x.dd_index_count(dd), nc = x.dd_instance_count(dd);
-    if (!ic && !nc) return;
+    if (!ic && !nc) return true;
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.FUNC_ADD);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -351,6 +370,7 @@ export class GLRenderer {
     }
     gl.disable(gl.SCISSOR_TEST);
     gl.bindVertexArray(null);
+    return true;
   }
 
   dispose() {

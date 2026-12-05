@@ -388,3 +388,5 @@ void cui__plat_placement(cui_app *app, cui_window_placement *out) {
     bool maximized = (flags & SDL_WINDOW_MAXIMIZED) || ((flags & SDL_WINDOW_MINIMIZED) && s->was_maximized);
     out->state = maximized ? CUI_WINDOW_MAXIMIZED : CUI_WINDOW_NORMAL;
 }
+
+CUI__PLAT_NO_SURFACES

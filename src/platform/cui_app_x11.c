@@ -31,6 +31,7 @@ typedef void (*PFN_glXSwapIntervalEXT)(Display *, GLXDrawable_, int);
 typedef int (*PFN_glXSwapIntervalMESA)(unsigned int);
 typedef Bool (*PFN_glXGetMscRateOML)(Display *, GLXDrawable_, int32_t *, int32_t *);
 typedef const char *(*PFN_glXQueryExtensionsString)(Display *, int);
+typedef void (*PFN_glXQueryDrawable)(Display *, GLXDrawable_, int, unsigned int *);
 
 #define GLX_X_RENDERABLE_ 0x8012
 #define GLX_DRAWABLE_TYPE_ 0x8010
@@ -50,6 +51,7 @@ typedef const char *(*PFN_glXQueryExtensionsString)(Display *, int);
 #define GLX_CONTEXT_CORE_PROFILE_BIT_ARB_ 0x0001
 #define GLX_CONTEXT_FLAGS_ARB_ 0x2094
 #define GLX_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB_ 0x0002
+#define GLX_BACK_BUFFER_AGE_EXT_ 0x20F4
 
 typedef struct {
     Display *dpy;
@@ -83,6 +85,7 @@ typedef struct {
     PFN_glXMakeCurrent MakeCurrent;
     PFN_glXSwapBuffers SwapBuffers;
     PFN_glXDestroyContext DestroyContext;
+    PFN_glXQueryDrawable QueryDrawable;
     PFN_glXGetMscRateOML GetMscRate;   /* refresh rate, when GLX_OML_sync_control is there */
     /* clipboard */
     char *clip_owned;
@@ -144,6 +147,14 @@ static const char *cui__x11_get_clip(void *user);
 static void cui__x11_set_clip(void *user, const char *utf8);
 static void cui__x11_set_cursor(void *user, cui_cursor c);
 static void cui__x11_text_input_rect(void *user, cui_rect caret);
+
+static int cui__x11_gl_buffer_age(cui_app *app) {
+    cui__x11 *x = app->plat;
+    unsigned int age = 0;
+    if (!x->ctx || !x->QueryDrawable) return -1;
+    x->QueryDrawable(x->dpy, x->win, GLX_BACK_BUFFER_AGE_EXT_, &age);
+    return (int)age;
+}
 
 static bool cui__x11_load_glx(cui__x11 *x) {
     if (!cui__x11_libgl) cui__x11_libgl = dlopen("libGL.so.1", RTLD_NOW | RTLD_GLOBAL);
@@ -436,6 +447,8 @@ bool cui__plat_gl_create(cui_app *app, bool vsync) {
     const char *ext = qes ? qes(x->dpy, DefaultScreen(x->dpy)) : NULL;
     if (ext && strstr(ext, "GLX_OML_sync_control"))
         x->GetMscRate = (PFN_glXGetMscRateOML)x->GetProcAddress((const unsigned char *)"glXGetMscRateOML");
+    x->QueryDrawable = ext && strstr(ext, "GLX_EXT_buffer_age") ? (PFN_glXQueryDrawable)dlsym(x->libgl, "glXQueryDrawable") : NULL;
+    app->gl_buffer_age = x->QueryDrawable ? cui__x11_gl_buffer_age : NULL;
     return true;
 }
 
@@ -456,6 +469,7 @@ double cui__plat_refresh_hz(cui_app *app) {
 void cui__plat_gl_release(cui_app *app) {
     cui__x11 *x = cui__x(app);
     x->GetMscRate = NULL;
+    app->gl_buffer_age = NULL;
     if (x->ctx) { x->MakeCurrent(x->dpy, None, NULL); x->DestroyContext(x->dpy, x->ctx); x->ctx = NULL; }
 }
 
@@ -1020,3 +1034,5 @@ void cui__plat_placement(cui_app *app, cui_window_placement *out) {
     out->has_position = x->normal_pos_known;
     out->state = maximized ? CUI_WINDOW_MAXIMIZED : CUI_WINDOW_NORMAL;
 }
+
+CUI__PLAT_NO_SURFACES

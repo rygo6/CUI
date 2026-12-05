@@ -4,6 +4,7 @@
  * resolved through the loader passed to cui_gl_create. */
 #include "../cui_internal.h"
 #include "cui/cui_render.h"
+#include "cui_damage.h"
 
 #if defined(_WIN32)
 #  define CUI_GLAPI __stdcall
@@ -23,6 +24,12 @@ typedef ptrdiff_t GLintptr_;
 typedef unsigned int GLbitfield_;
 
 #define GL_TRIANGLES_ 0x0004
+#define GL_NEAREST_ 0x2600
+#define GL_FRAMEBUFFER_ 0x8D40
+#define GL_READ_FRAMEBUFFER_ 0x8CA8
+#define GL_DRAW_FRAMEBUFFER_ 0x8CA9
+#define GL_DRAW_FRAMEBUFFER_BINDING_ 0x8CA6
+#define GL_COLOR_ATTACHMENT0_ 0x8CE0
 #define GL_UNSIGNED_INT_ 0x1405
 #define GL_UNSIGNED_BYTE_ 0x1401
 #define GL_FLOAT_ 0x1406
@@ -84,6 +91,7 @@ typedef struct {
     void (CUI_GLAPI *DrawElementsInstancedBaseInstance)(GLenum_, GLsizei_, GLenum_, const void *, GLsizei_, GLuint_);   /* OpenGL 4.2; else NULL */
     void (CUI_GLAPI *VertexAttribIPointer)(GLuint_, GLint_, GLenum_, GLsizei_, const void *);
     const unsigned char *(CUI_GLAPI *GetString)(GLenum_);
+    void (CUI_GLAPI *GetIntegerv)(GLenum_, GLint_ *);
     void (CUI_GLAPI *GenBuffers)(GLsizei_, GLuint_ *);
     void (CUI_GLAPI *DeleteBuffers)(GLsizei_, const GLuint_ *);
     void (CUI_GLAPI *BindBuffer)(GLenum_, GLuint_);
@@ -112,7 +120,15 @@ typedef struct {
     void (CUI_GLAPI *BindAttribLocation)(GLuint_, GLuint_, const GLchar_ *);
     void (CUI_GLAPI *ReadPixels)(GLint_, GLint_, GLsizei_, GLsizei_, GLenum_, GLenum_, void *);
     void (CUI_GLAPI *Finish)(void);
+    void (CUI_GLAPI *GenFramebuffers)(GLsizei_, GLuint_ *);
+    void (CUI_GLAPI *DeleteFramebuffers)(GLsizei_, const GLuint_ *);
+    void (CUI_GLAPI *BindFramebuffer)(GLenum_, GLuint_);
+    void (CUI_GLAPI *FramebufferTexture2D)(GLenum_, GLenum_, GLenum_, GLuint_, GLint_);
+    void (CUI_GLAPI *BlitFramebuffer)(GLint_, GLint_, GLint_, GLint_, GLint_, GLint_, GLint_, GLint_, GLbitfield_, GLenum_);
 } cui__gl_fns;
+
+#define CUI__GL_PAST 4         /* back buffers older than this many frames are drawn whole */
+#define CUI__GL_PAST_BOXES 24
 
 struct cui_gl_renderer {
     cui__gl_fns gl;
@@ -120,6 +136,12 @@ struct cui_gl_renderer {
     GLint_ u_viewport, u_tex;
     GLuint_ inst_program, inst_vao, inst_vbo, inst_ebo;   /* records: one instance of a quad each */
     GLint_ inst_u_scale, inst_u_tex;
+    struct { GLuint_ fbo, tex; int w, h; bool stale; } kept;   /* the window as drawn so far */
+    uint32_t list_ids[1 + CUI_SURFACES]; int list_count;   /* the lists kept was made of */
+    bool direct;                      /* this frame goes straight to the window (damage_direct) */
+    int age;                          /* cui_gl_buffer_age: -1 when the system cannot tell */
+    int past_w, past_h;               /* the window size the past frames were drawn at */
+    struct { int count; cui_rect box[CUI__GL_PAST_BOXES]; } past[CUI__GL_PAST];   /* what each shown frame changed, newest first; -1: all */
     bool es;
     bool base_instance;               /* a draw names its first record (OpenGL 4.2) */
     bool software;   /* the driver draws on the CPU (llvmpipe, SwiftShader, ...) */
@@ -320,6 +342,7 @@ cui_gl_renderer *cui_gl_create(cui_gl_loader loader) {
     if (!loader) return NULL;
     cui_gl_renderer *r = calloc(1, sizeof *r);
     if (!r) return NULL;
+    r->age = -1;
     const char *missing = NULL;
     CUI__LOAD(Enable); CUI__LOAD(Disable); CUI__LOAD(BlendFunc); CUI__LOAD(BlendEquation);
     CUI__LOAD(Viewport); CUI__LOAD(Scissor); CUI__LOAD(ClearColor); CUI__LOAD(Clear);
@@ -334,6 +357,8 @@ cui_gl_renderer *cui_gl_create(cui_gl_loader loader) {
     CUI__LOAD(UseProgram); CUI__LOAD(GetUniformLocation); CUI__LOAD(Uniform1i); CUI__LOAD(Uniform2f);
     CUI__LOAD(BindAttribLocation); CUI__LOAD(ReadPixels); CUI__LOAD(Finish);
     CUI__LOAD(VertexAttribIPointer);
+    CUI__LOAD(GetIntegerv); CUI__LOAD(GenFramebuffers); CUI__LOAD(DeleteFramebuffers); CUI__LOAD(BindFramebuffer);
+    CUI__LOAD(FramebufferTexture2D); CUI__LOAD(BlitFramebuffer);
     if (missing) {
         fprintf(stderr, "cui: OpenGL function %s not available\n", missing);
         free(r);
@@ -436,6 +461,7 @@ void cui_gl_destroy(cui_gl_renderer *r) {
     r->gl.DeleteBuffers(1, &r->ebo);
     r->gl.DeleteVertexArrays(1, &r->vao);
     r->gl.DeleteProgram(r->program);
+    if (r->kept.fbo) { r->gl.DeleteFramebuffers(1, &r->kept.fbo); r->gl.DeleteTextures(1, &r->kept.tex); }
     r->gl.DeleteBuffers(1, &r->inst_vbo);
     r->gl.DeleteBuffers(1, &r->inst_ebo);
     r->gl.DeleteVertexArrays(1, &r->inst_vao);
@@ -531,17 +557,20 @@ static void cui__gl_draw_records(cui_gl_renderer *r, uint32_t first, uint32_t co
     r->gl.DrawElementsInstanced(GL_TRIANGLES_, 6, GL_UNSIGNED_SHORT_, (const void *)0, (GLsizei_)count);
 }
 
-void cui_gl_render(cui_gl_renderer *r, const cui_draw_data *dd, bool clear) {
+/* Premultiplied, as the target is: a surface has no color and clears to nothing. */
+static void cui__gl_clear(cui_gl_renderer *r, const cui_draw_data *dd) {
+    cui_color c = dd->clear_color;
+    float a = c.a / 255.0f;
+    r->gl.ClearColor(c.r / 255.0f * a, c.g / 255.0f * a, c.b / 255.0f * a, a);
+    r->gl.Clear(GL_COLOR_BUFFER_BIT_);
+}
+
+/* dd with its top left at ox, oy of a framebuffer TH pixels high. */
+static void cui__gl_draw(cui_gl_renderer *r, const cui_draw_data *dd, bool clear, int ox, int oy, int TH) {
     if (!r || !dd) return;
     int W = dd->width_px, H = dd->height_px;
-    r->gl.Viewport(0, 0, W, H);
-    if (clear) {
-        /* The surface is premultiplied, so a translucent clear is too. */
-        float ca = dd->clear_color.a / 255.0f;
-        r->gl.ClearColor(dd->clear_color.r / 255.0f * ca, dd->clear_color.g / 255.0f * ca,
-                         dd->clear_color.b / 255.0f * ca, ca);
-        r->gl.Clear(GL_COLOR_BUFFER_BIT_);
-    }
+    r->gl.Viewport(ox, TH - oy - H, W, H);
+    if (clear) cui__gl_clear(r, dd);
     bool instances = dd->instance_count > 0;
     if (dd->index_count == 0 && !instances) return;
     r->gl.Enable(GL_BLEND_);
@@ -581,7 +610,7 @@ void cui_gl_render(cui_gl_renderer *r, const cui_draw_data *dd, bool clear) {
         int x0 = (int)floorf(c->clip.x), y0 = (int)floorf(c->clip.y);
         int x1 = (int)ceilf(c->clip.x + c->clip.w), y1 = (int)ceilf(c->clip.y + c->clip.h);
         if (x1 <= x0 || y1 <= y0) continue;
-        r->gl.Scissor(x0, H - y1, x1 - x0, y1 - y0);
+        r->gl.Scissor(ox + x0, TH - oy - y1, x1 - x0, y1 - y0);
         cui_texture t = c->texture ? c->texture : dd->font_atlas;
         int slot = (int)t - 1;
         GLuint_ tid = (slot >= 0 && slot < r->tex_count) ? r->tex[slot].id : 0;
@@ -595,6 +624,232 @@ void cui_gl_render(cui_gl_renderer *r, const cui_draw_data *dd, bool clear) {
     r->gl.Disable(GL_SCISSOR_TEST_);
     r->gl.BindVertexArray(0);
     r->gl.UseProgram(0);
+}
+
+void cui_gl_render(cui_gl_renderer *r, const cui_draw_data *dd, bool clear) { if (dd) cui__gl_draw(r, dd, clear, 0, 0, dd->height_px); }
+void cui_gl_render_at(cui_gl_renderer *r, const cui_draw_data *dd, int x, int y, int target_height) { cui__gl_draw(r, dd, false, x, y, target_height); }
+
+/* One kept texture, given new storage on a resize. True when the size changed. */
+static bool cui__gl_kept_size(cui_gl_renderer *r, int W, int H) {
+    if (r->kept.w == W && r->kept.h == H) return false;
+    if (!r->kept.fbo) {   /* made once: a driver can hold on to every texture a resize deletes */
+        r->gl.GenTextures(1, &r->kept.tex);
+        r->gl.BindTexture(GL_TEXTURE_2D_, r->kept.tex);
+        r->gl.TexParameteri(GL_TEXTURE_2D_, GL_TEXTURE_MIN_FILTER_, GL_NEAREST_);
+        r->gl.TexParameteri(GL_TEXTURE_2D_, GL_TEXTURE_MAG_FILTER_, GL_NEAREST_);
+        r->gl.GenFramebuffers(1, &r->kept.fbo);
+    }
+    r->gl.BindTexture(GL_TEXTURE_2D_, r->kept.tex);
+    r->gl.TexImage2D(GL_TEXTURE_2D_, 0, GL_RGBA8_, W, H, 0, GL_RGBA_, GL_UNSIGNED_BYTE_, NULL);
+    r->gl.BindFramebuffer(GL_FRAMEBUFFER_, r->kept.fbo);
+    r->gl.FramebufferTexture2D(GL_FRAMEBUFFER_, GL_COLOR_ATTACHMENT0_, GL_TEXTURE_2D_, r->kept.tex, 0);
+    r->kept.w = W; r->kept.h = H;
+    r->kept.stale = true;   /* what it holds was drawn for another size */
+    return true;
+}
+
+/* Brings the kept image up to date with the frame; false: the frame is as it was. */
+static bool cui__gl_kept_update(cui_gl_renderer *r, const cui_draw_data *dd, cui_damage *d) {
+    int W = dd->width_px, H = dd->height_px;
+    if (cui__gl_kept_size(r, W, H)) cui_damage_reset(d);   /* the image holds nothing of this size yet */
+    cui_rect rect;
+    bool full = false;
+    bool changed = cui_damage_track(d, dd, &rect, &full);
+    r->direct = cui_damage_direct(d);
+    if (r->direct) {
+        if (changed) r->kept.stale = true;
+        return changed;
+    }
+    bool stale = r->kept.stale;   /* back to the kept image: all of it first */
+    if (!changed && !stale) return false;
+    if (stale) { full = true; r->kept.stale = false; }
+    r->gl.BindFramebuffer(GL_FRAMEBUFFER_, r->kept.fbo);
+    r->gl.Viewport(0, 0, W, H);
+    if (full) {
+        cui__gl_clear(r, dd);
+        cui_gl_render(r, dd, false);
+    } else {
+        cui_rect part[CUI_DAMAGE_BOXES];
+        int parts = 0;
+        const cui_draw_data *cut = cui_damage_clip_boxes(d, dd, part, &parts);
+        if (!cut) { cui__gl_clear(r, dd); cui_gl_render(r, dd, false); return true; }
+        r->gl.Enable(GL_SCISSOR_TEST_);
+        for (int i = 0; i < parts; i++) {
+            r->gl.Scissor((GLint_)part[i].x, H - (GLint_)(part[i].y + part[i].h), (GLsizei_)part[i].w, (GLsizei_)part[i].h);
+            cui__gl_clear(r, dd);
+        }
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        cui_gl_render(r, cut, false);
+    }
+    return true;
+}
+
+/* The kept image, whole, into the window's framebuffer. */
+static void cui__gl_kept_show(cui_gl_renderer *r, GLuint_ target, int W, int H) {
+    r->gl.BindFramebuffer(GL_READ_FRAMEBUFFER_, r->kept.fbo);
+    r->gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, target);
+    r->gl.Viewport(0, 0, W, H);
+    r->gl.Disable(GL_SCISSOR_TEST_);
+    r->gl.BlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT_, GL_NEAREST_);
+    r->gl.BindFramebuffer(GL_FRAMEBUFFER_, target);
+}
+
+void cui_gl_buffer_age(cui_gl_renderer *r, int age) { if (r) r->age = age; }
+
+/* Adds what the back buffer missed to the frame's own boxes (room for CUI__GL_AGED); -1: draw all of it. */
+#define CUI__GL_AGED ((CUI__GL_PAST + 1) * CUI__GL_PAST_BOXES)
+static int cui__gl_aged_boxes(cui_gl_renderer *r, cui_rect *boxes, int own, int W, int H) {
+    if (r->past_w != W || r->past_h != H) {
+        for (int i = 0; i < CUI__GL_PAST; i++) r->past[i].count = -1;
+        r->past_w = W; r->past_h = H;
+    }
+    int n = own;
+    if (r->age < 1 || r->age - 1 > CUI__GL_PAST) n = -1;
+    for (int i = 0; n >= 0 && i < r->age - 1; i++) {
+        if (r->past[i].count < 0) { n = -1; break; }
+        memcpy(boxes + n, r->past[i].box, sizeof *boxes * (size_t)r->past[i].count);
+        n += r->past[i].count;
+    }
+    if (n > 0) {
+        n = cui__damage_boxes_apart(boxes, n);
+        float area = 0;
+        for (int i = 0; i < n; i++) area += boxes[i].w * boxes[i].h;
+        if (area >= CUI__DMG_FULL_SHARE * (float)W * (float)H) n = -1;
+    }
+    r->kept.stale = true;   /* (should the kept image be used again) */
+    return n;
+}
+
+/* The frame that is about to be shown changed these boxes (own, -1: all): the buffers shown before it missed them. */
+static void cui__gl_aged_shown(cui_gl_renderer *r, const cui_rect *told, int own) {
+    memmove(r->past + 1, r->past, sizeof r->past[0] * (CUI__GL_PAST - 1));
+    r->past[0].count = own > CUI__GL_PAST_BOXES ? -1 : own;
+    if (r->past[0].count > 0) memcpy(r->past[0].box, told, sizeof *told * (size_t)own);
+}
+
+/* cui_gl_render_damaged where the back buffer's age is known: straight into it, with no kept image. */
+static bool cui__gl_render_aged(cui_gl_renderer *r, const cui_draw_data *dd, cui_damage *d, bool present_anyway) {
+    int W = dd->width_px, H = dd->height_px;
+    cui_rect rect, boxes[CUI__GL_AGED], told[CUI_DAMAGE_BOXES];
+    bool full = false;
+    bool changed = cui_damage_track(d, dd, &rect, &full);
+    r->direct = cui_damage_direct(d);
+    if (!changed && !present_anyway) return false;
+    bool whole = full || present_anyway || r->direct;
+    int own = whole ? -1 : cui_damage_boxes(d, told, CUI_DAMAGE_BOXES);
+    if (own > 0) memcpy(boxes, told, sizeof *told * (size_t)own);
+    int n = cui__gl_aged_boxes(r, boxes, own, W, H);
+    const cui_draw_data *cut = n > 0 ? cui_damage_clip_rects(d, dd, boxes, n) : NULL;
+    r->gl.Viewport(0, 0, W, H);
+    if (n > 0 && cut) {
+        r->gl.Enable(GL_SCISSOR_TEST_);
+        for (int i = 0; i < n; i++) {
+            r->gl.Scissor((GLint_)boxes[i].x, H - (GLint_)(boxes[i].y + boxes[i].h), (GLsizei_)boxes[i].w, (GLsizei_)boxes[i].h);
+            cui__gl_clear(r, dd);
+        }
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        cui_gl_render(r, cut, false);
+    } else if (n) {
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        cui__gl_clear(r, dd);
+        cui_gl_render(r, dd, false);
+    }
+    cui__gl_aged_shown(r, told, own);
+    return true;
+}
+
+bool cui_gl_render_damaged(cui_gl_renderer *r, const cui_draw_data *dd, cui_damage *d, bool present_anyway) {
+    if (!r || !dd || !d) return false;
+    int W = dd->width_px, H = dd->height_px;
+    if (W <= 0 || H <= 0) return false;
+    GLint_ target = 0;   /* the window's framebuffer: not always 0 */
+    r->gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &target);
+    if (r->list_count != 1 || r->list_ids[0] != 0) { cui_damage_reset(d); r->list_count = 1; r->list_ids[0] = 0; }   /* the kept image was made of other lists */
+    if (r->age >= 0) return cui__gl_render_aged(r, dd, d, present_anyway);
+    bool did = cui__gl_kept_update(r, dd, d);
+    r->gl.BindFramebuffer(GL_FRAMEBUFFER_, (GLuint_)target);
+    if (!did && !present_anyway) return false;
+    if (r->direct) {   /* much of the window keeps changing: straight into it, with no copy */
+        r->gl.Viewport(0, 0, W, H);
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        cui__gl_clear(r, dd);
+        cui_gl_render(r, dd, false);
+        return true;
+    }
+    cui__gl_kept_show(r, (GLuint_)target, W, H);
+    return true;
+}
+
+bool cui_gl_render_lists(cui_gl_renderer *r, const cui_render_list *lists, int count, bool present_anyway) {
+    if (!r || !lists || count < 1 || !lists[0].draw || !lists[0].damage) return false;
+    if (count > 1 + CUI_SURFACES) count = 1 + CUI_SURFACES;
+    bool same = count == r->list_count;
+    for (int i = 0; same && i < count; i++) same = r->list_ids[i] == lists[i].id;
+    if (count == 1 && same) return cui_gl_render_damaged(r, lists[0].draw, lists[0].damage, present_anyway);
+    const cui_draw_data *dd = lists[0].draw;
+    int W = dd->width_px, H = dd->height_px;
+    if (W <= 0 || H <= 0) return false;
+    GLint_ target = 0;
+    r->gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &target);
+    bool aged = r->age >= 0;
+    if ((aged ? r->past_w != W || r->past_h != H : r->kept.w != W || r->kept.h != H) || !same) {
+        /* another size, or other lists than the frame before: nothing of the kept image holds */
+        if (aged) r->past_w = 0; else cui__gl_kept_size(r, W, H);
+        for (int i = 0; i < count; i++) cui_damage_reset(lists[i].damage);
+        r->list_count = count;
+        for (int i = 0; i < count; i++) r->list_ids[i] = lists[i].id;
+    }
+    cui_rect boxes[3 * (1 + CUI_SURFACES) + CUI__GL_AGED];   /* a list's change, where it lay and where it lies */
+    int n = cui_damage_track_lists(lists, count, boxes, 3 * (1 + CUI_SURFACES));
+    r->direct = cui_damage_direct(lists[0].damage);
+    if (!n && !present_anyway) { r->gl.BindFramebuffer(GL_FRAMEBUFFER_, (GLuint_)target); return false; }
+    if (r->direct) {   /* much of the window keeps changing: every list straight into it, with no copy */
+        r->gl.BindFramebuffer(GL_FRAMEBUFFER_, (GLuint_)target);
+        r->gl.Viewport(0, 0, W, H);
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        cui__gl_clear(r, dd);
+        for (int i = 0; i < count; i++) cui__gl_draw(r, lists[i].draw, false, lists[i].x, lists[i].y, H);
+        r->kept.stale = true;
+        if (aged) cui__gl_aged_shown(r, NULL, -1);
+        return true;
+    }
+    if (aged) {   /* straight into the back buffer: what this frame changed and what the buffer missed */
+        cui_rect told[CUI__GL_PAST_BOXES];
+        int own = n > CUI__GL_PAST_BOXES || (!n && present_anyway) ? -1 : n;
+        if (own > 0) memcpy(told, boxes, sizeof *told * (size_t)own);
+        n = cui__gl_aged_boxes(r, boxes, own, W, H);
+        cui__gl_aged_shown(r, told, own);
+    } else if (r->kept.stale) { n = -1; r->kept.stale = false; }   /* back to the kept image: all of it first */
+    r->gl.BindFramebuffer(GL_FRAMEBUFFER_, aged ? (GLuint_)target : r->kept.fbo);
+    r->gl.Viewport(0, 0, W, H);
+    if (n < 0) {
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        cui__gl_clear(r, dd);
+        for (int i = 0; i < count; i++) cui__gl_draw(r, lists[i].draw, false, lists[i].x, lists[i].y, H);
+    }
+    for (int b = 0; b < n; b++) {
+        r->gl.Viewport(0, 0, W, H);
+        r->gl.Enable(GL_SCISSOR_TEST_);
+        r->gl.Scissor((GLint_)boxes[b].x, H - (GLint_)(boxes[b].y + boxes[b].h), (GLsizei_)boxes[b].w, (GLsizei_)boxes[b].h);
+        cui__gl_clear(r, dd);
+        r->gl.Disable(GL_SCISSOR_TEST_);
+        for (int i = 0; i < count; i++) {   /* every list that reaches into the box, in order: they are blended into one image */
+            cui_rect in = { boxes[b].x - (float)lists[i].x, boxes[b].y - (float)lists[i].y, boxes[b].w, boxes[b].h };
+            if (in.x >= (float)lists[i].draw->width_px || in.y >= (float)lists[i].draw->height_px || in.x + in.w <= 0 || in.y + in.h <= 0) continue;
+            cui__gl_draw(r, cui_damage_clip(lists[i].damage, lists[i].draw, in), false, lists[i].x, lists[i].y, H);
+        }
+    }
+    r->gl.BindFramebuffer(GL_FRAMEBUFFER_, (GLuint_)target);
+    if (!aged) cui__gl_kept_show(r, (GLuint_)target, W, H);
+    return true;
+}
+
+void cui_gl_render_surface(cui_gl_renderer *r, const cui_draw_data *dd) {
+    if (!r || !dd) return;
+    r->gl.Viewport(0, 0, dd->width_px, dd->height_px);
+    r->gl.Disable(GL_SCISSOR_TEST_);
+    cui__gl_clear(r, dd);
+    cui_gl_render(r, dd, false);
 }
 
 void cui_gl_read_pixels(cui_gl_renderer *r, int w, int h, void *rgba) {

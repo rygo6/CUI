@@ -22,9 +22,19 @@ Other options: `--storm` (a new window size and display scale every 10 frames), 
 
 A 30 second headless run of the Notes example is part of `ctest`.
 
-`cui_gpu_bench` (`tests/gpu_bench.c`) compares renderers in a real window. On each page of the gallery the pointer hovers over a control, clicks two others and scrolls the content, with one idle frame after each action. Every other page the window jumps to a new size, and four pages drag it over a second as if the corner were held. A pass is about 12 seconds, held to 60 frames a second (`--fps N`, `--fps 0` for the display's rate). `--renderer gpu|opengl|software` picks the renderer and `--uncapped` stops it waiting for the display. It reports frame times, the resize calls, CPU time, peak memory, and how many moves and clicks landed on controls. It cannot see the GPU's or the compositor's load; the [GPU comparison](#direct3d-12-vulkan-and-metal-against-opengl) samples them from outside. ctest does not run it.
+Three benches compare renderers in a real window (`tests/gpu_bench.h`), with the same options and totals.
 
-On Windows the bench counts CPU cycles (`QueryProcessCycleTime`), as the 15.6 ms process clock read one build as 2.6% to 6.9% of a core.
+`cui_gpu_bench_full` (`tests/gpu_bench_full.c`) changes most of the window in most frames. On each page of the gallery the pointer hovers over a control, clicks two others and scrolls the content, with one idle frame after each action. Every other page the window jumps to a new size, and four pages drag it over a second as if the corner were held. A pass is about 12 seconds, held to 60 frames a second (`--fps N`, `--fps 0` for the display's rate). `--renderer gpu|opengl|software` picks the renderer and `--uncapped` stops it waiting for the display. It reports frame times, the resize calls, CPU time, peak memory, and how many moves and clicks landed on controls. It cannot see the GPU's or the compositor's load; the [GPU comparison](#direct3d-12-vulkan-and-metal-against-opengl) samples them from outside. ctest does not run it.
+
+`cui_gpu_bench_animators` (`tests/gpu_bench_animators.c`) changes one small thing at a time (a caret, a spinner, a hover, a scroll), about 17 seconds.
+
+`cui_gpu_bench_mixed` (`tests/gpu_bench_mixed.c`) alternates animators phases with gallery pages, about 25 seconds.
+
+The same three run in a browser with the site's WebGL 2 renderer (`tests/gpu_bench_web.c`, `tests/gpu_bench_web.html`).
+
+On Windows the benches count CPU cycles (`QueryProcessCycleTime`), as the 15.6 ms process clock read one build as 2.6% to 6.9% of a core.
+
+`cui_test_dirty_rect --window` (`tests/test_dirty_rect.c`) uses one app window 20 ways and prints what each costs; without `--window`, as ctest runs it, it checks every partly drawn frame against the frame drawn whole.
 
 ## Results
 
@@ -125,23 +135,28 @@ Ten simulated minutes of each app, run one at a time on an otherwise idle machin
 
 The GPU renderers (`cui_gpu_*`) draw the same shapes with the same shader as OpenGL; they differ in how the picture reaches the compositor.
 
-**How it was run.** `cui_gpu_bench`, the gallery at 60 frames a second, mean of 15 alternated runs per renderer on 2026-12-10, pinned to performance cores; macOS gives only the whole GPU's busy figure.
+**How it was run.** `cui_gpu_bench_full`, the gallery at 60 frames a second, mean of 15 alternated runs per renderer on 2026-12-10, pinned to performance cores; macOS gives only the whole GPU's busy figure, and WebGL 2 rows are a browser's whole cost.
 
 | Machine | Renderer | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB |
 |---|---|---|---|---|---|
-| HX370-890M-Arch | Vulkan | 5.2 | 2.7 | 116 | 40.7 |
-|  | OpenGL | 5.2 | 3.8 | 173 | 61.6 |
-| C7-350-Fedora | Vulkan | 2.5 | 2.5 | 60 | 84.2 |
-|  | OpenGL | 3.8 | 3.8 | 68 | 298.9 |
-| 5950X-6650XT-Win | Direct3D 12 | 6.1 | 1.7 | 68 | 22.8 |
-|  | OpenGL | 8.0 | 2.6 | 106 | 63.0 |
-| 12900KF-2080Ti-Win | Direct3D 12 | 4.6 | 21.7 | 104 | 53.9 |
-|  | OpenGL | 6.5 | 0.17 | 89 | 58.7 |
-| A18Pro-A18Pro-macOS | Metal | 27.4 | 37.0 | 109 | n/a |
-|  | OpenGL | 25.8 | 43.7 | 112 | n/a |
-| M5-M5-macOS | Metal | 21.7 | 17.5 | 110 | n/a |
-|  | OpenGL | 22.8 | 25.9 | 113 | n/a |
+| HX370-890M-Arch | Vulkan | 5.2 | 2.6 | 118 | 40.7 |
+|  | OpenGL | 5.3 | 3.6 | 173 | 61.6 |
+|  | WebGL 2 | 21.9 | 4.8 | 502 | 175.8 |
+| C7-350-Fedora | Vulkan | 2.6 | 2.2 | 60 | 84.2 |
+|  | OpenGL | 3.6 | 3.5 | 68 | 205.6 |
+|  | WebGL 2 | 24.9 | 6.8 | 657 | 140.1 |
+| 5950X-6650XT-Win | Direct3D 12 | 5.9 | 1.3 | 70 | 23.6 |
+|  | OpenGL | 8.0 | 2.5 | 108 | 87.1 |
+|  | WebGL 2 | 30.9 | 2.7 | 1018 | 289.1 |
+| 12900KF-2080Ti-Win | Direct3D 12 | 4.5 | 22.7 | 103 | 54.0 |
+|  | OpenGL | 7.8 | 0.30 | 92 | 77.8 |
+|  | WebGL 2 | 24.3 | 2.9 | 1474 | 361.1 |
+| A18Pro-A18Pro-macOS | Metal | 27.7 | 36.4 | 109 | n/a |
+|  | OpenGL | 26.1 | 42.0 | 112 | n/a |
+| M5-M5-macOS | Metal | 21.9 | 17.9 | 110 | n/a |
+|  | OpenGL | 23.3 | 25.1 | 113 | n/a |
+|  | WebGL 2 | 24.2 | 13.7 | 1241 | n/a |
 
-The GPU renderer takes OpenGL's CPU or less everywhere but the A18Pro-A18Pro-macOS (6% more) and holds less GPU memory; the 12900KF-2080Ti-Win Direct3D 12 busy cell is not a measure (driver 621.47).
+The GPU renderer takes OpenGL's CPU or less everywhere but the A18Pro-A18Pro-macOS (6% more) and holds less GPU memory; the 12900KF-2080Ti-Win Direct3D 12 busy cell is [not a measure](performance-experiments.md#dirty-tracking).
 
 **Summary**

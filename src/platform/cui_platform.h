@@ -6,6 +6,8 @@
 #include "cui/cui_app.h"
 #include "cui/cui_render.h"
 
+typedef struct cui__app_surface { bool shown; int x, y, w, h, order; } cui__app_surface;
+
 struct cui_app {
     cui_ctx *ui;
     cui_app_desc desc;
@@ -26,22 +28,31 @@ struct cui_app {
     struct cui_gpu_renderer *gpu;       /* the platform's GPU renderer (CUI_D3D12, CUI_VULKAN or CUI_METAL builds) */
     uint8_t *sw_pixels;
     int sw_w, sw_h;
+    struct cui_damage *damage;         /* the window's tracker (damage_tracking) */
+    int (*gl_buffer_age)(cui_app *app);   /* set by a backend that can tell: cui_gl_buffer_age's age for the next frame */
+    struct cui_presenter *presenter;   /* GPU renderers: shows the window's and surfaces' lists */
+    int native_surfaces;               /* surfaces are the system's own: 0 not asked, 1 yes, 2 no */
+    cui__app_surface surface[CUI_SURFACES];   /* as the system has */
+    struct cui_damage *surface_damage[CUI_SURFACES];   /* per system surface, made on first use */
     bool software;
     bool running;
     bool in_frame;
     bool presented_once;
-    bool force_present;       /* software: the window needs the whole picture again (exposed, resized) */
+    bool force_present;       /* the window needs the whole picture again (exposed, resized) */
+    bool held_frame;          /* the last frame changed nothing and was not presented */
     bool discard_frame;       /* a native frame change invalidated this frame's viewport */
     double last_time;
     double last_present;
     double hz, hz_checked;     /* display refresh rate (60 when the backend cannot tell) and when it was asked */
     double pace_start;         /* vsync check: start of the current run of animation frames */
+    double pace_anchor;        /* damage tracking: start of the display period, per the last swap */
     int pace_frames, pace_fast;
     bool vsync_off;            /* vsync was asked for, but the swap does not wait: pace by the clock */
     bool present_fast;         /* the backend presents without vsync for a window transition: pace by the clock */
     void (*frame_cb)(cui_ctx *ui, void *user);
     void *frame_user;
     bool in_live_resize;
+    bool live_resize;          /* the window is being dragged to a new size (Cocoa, Win32) */
     void *plat;                /* backend state */
     bool title_bar;            /* the app draws the caption instead of the system */
     bool (*set_custom_title_bar)(cui_app *app, bool custom);   /* optional window-thread frame change */
@@ -75,6 +86,18 @@ double cui__plat_now(void);
 int cui__plat_system_dark(void);                      /* -1 unknown, 0 light, 1 dark */
 bool cui__plat_file_dialog(cui_app *app, const cui_file_dialog_opts *o, char *out, size_t cap);
 bool cui__plat_open_url(const char *url);
+
+/* Surfaces (cui_box.surface) as surfaces of the system's, which it lays over the window. */
+bool cui__plat_surface_begin(cui_app *app, int slot, int x, int y, int w, int h, int order);   /* OpenGL draws to it; false: no such surfaces */
+void cui__plat_surface_end(cui_app *app, int slot);                                            /* shows it; the window is drawn to again */
+void cui__plat_surface_move(cui_app *app, int slot, int x, int y, int order);                  /* place or order only, nothing drawn */
+void cui__plat_surface_hide(cui_app *app, int slot);                                           /* off the screen */
+/* A backend with no such surfaces: the frame is drawn as one list. */
+#define CUI__PLAT_NO_SURFACES \
+    bool cui__plat_surface_begin(cui_app *app, int slot, int x, int y, int w, int h, int order) { (void)app; (void)slot; (void)x; (void)y; (void)w; (void)h; (void)order; return false; } \
+    void cui__plat_surface_end(cui_app *app, int slot) { (void)app; (void)slot; } \
+    void cui__plat_surface_move(cui_app *app, int slot, int x, int y, int order) { (void)app; (void)slot; (void)x; (void)y; (void)order; } \
+    void cui__plat_surface_hide(cui_app *app, int slot) { (void)app; (void)slot; }
 
 /* Shared helpers for backends. */
 void cui__app_set_applied_backdrop(cui_app *app, cui_window_backdrop role);

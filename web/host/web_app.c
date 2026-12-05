@@ -10,6 +10,8 @@
 static cui_app_desc app_desc;
 static void (*app_frame)(cui_ctx *ui, void *user);
 static void *app_user;
+static cui_ctx *app_ui;          /* the context of the frame being built, for cui_app_size */
+static int want_w, want_h;       /* a size cui_app_set_size asked for, until the page takes it */
 
 int web_app_main(void);
 EXPORT(web_boot) int web_boot(void) { return web_app_main(); }
@@ -37,6 +39,7 @@ int web_content_warmup(int i) { (void)i; return 0; }
 void web_content_input(int i, cui_ctx *ui, int f) { (void)i; (void)ui; (void)f; }
 void web_content_build(int i, cui_ctx *ui, int f) {
     (void)i; (void)f;
+    app_ui = ui;
     if (app_frame) app_frame(ui, app_user);
 }
 
@@ -58,8 +61,10 @@ bool cui_app_set_backdrop(cui_app *app, cui_window_backdrop backdrop) { (void)ap
 cui_window_backdrop cui_app_backdrop(cui_app *app) { (void)app; return CUI_BACKDROP_NONE; }
 void cui_app_set_backdrop_opacity(cui_app *app, uint8_t opacity) { (void)app; (void)opacity; }
 uint8_t cui_app_backdrop_opacity(cui_app *app) { (void)app; return 0; }
-void cui_app_set_size(cui_app *app, int width, int height) { (void)app; (void)width; (void)height; }
-cui_vec2 cui_app_size(cui_app *app) { (void)app; return (cui_vec2){ web_content_width(0), web_content_height(0) }; }
+void cui_app_set_size(cui_app *app, int width, int height) { (void)app; want_w = width; want_h = height; }
+cui_vec2 cui_app_size(cui_app *app) { (void)app; return app_ui ? cui_viewport_size(app_ui) : (cui_vec2){ web_content_width(0), web_content_height(0) }; }
+/* The size the app last asked for as width * 65536 + height, once: the page resizes its canvas to it. 0: none. */
+EXPORT(web_app_wanted_size) int web_app_wanted_size(void) { int v = want_w << 16 | want_h; want_w = want_h = 0; return v; }
 bool cui_app_is_software(cui_app *app) { (void)app; return true; }
 void *cui_app_native_window(cui_app *app) { (void)app; return NULL; }
 const char *cui_app_backend(cui_app *app) { (void)app; return "web"; }

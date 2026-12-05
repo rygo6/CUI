@@ -32,7 +32,7 @@ export -f compile
 export CC HERE ROOT
 
 # 1. the library and the tiny libc
-LIB_SRCS=("$ROOT"/src/cui_*.c "$ROOT/src/render/cui_render_sw.c")
+LIB_SRCS=("$ROOT"/src/cui_*.c "$ROOT/src/render/cui_render_sw.c" "$ROOT/src/render/cui_damage.c")
 pids=()
 for s in "${LIB_SRCS[@]}"; do
     compile "$s" "$OUT/obj/lib_$(basename "${s%.c}").o" &
