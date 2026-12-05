@@ -1,10 +1,11 @@
 /*
  * CUI app layer: a window, an event loop and a renderer in a few lines.
  *
- * Native backends: Win32 (Windows), Cocoa (macOS), X11 (Linux/BSD).
- * Optional backends: SDL2 and GLFW (Wayland, consoles, anything SDL runs on).
- * Rendering uses OpenGL 3.3 when available and falls back to the built-in
- * software renderer, so apps also run in VMs and on remote desktops.
+ * Native backends: Win32 (Windows), Cocoa (macOS), X11 and Wayland (Linux/BSD).
+ * Optional backends: SDL2, SDL3 and GLFW (consoles, anything SDL runs on).
+ * Rendering uses the platform's GPU renderer (Direct3D 12, Vulkan or Metal) where
+ * built, else OpenGL 3.3, and falls back to the built-in software renderer, so
+ * apps also run in VMs and on remote desktops.
  *
  * Loop style:
  *
@@ -33,9 +34,10 @@ extern "C" {
 #endif
 
 typedef struct cui_app cui_app;
+struct cui_damage_stats;   /* cui_render.h */
 
 typedef enum cui_renderer_kind {
-    CUI_RENDERER_AUTO = 0,     /* OpenGL, or software when there is no GPU (CPU-drawn OpenGL, X11 and Win32) */
+    CUI_RENDERER_AUTO = 0,     /* GPU renderer where built, else OpenGL; software when OpenGL is CPU drawn */
     CUI_RENDERER_OPENGL,
     CUI_RENDERER_SOFTWARE,
     CUI_RENDERER_GPU           /* the platform's GPU renderer, in builds that have it: Direct3D 12 on Windows (CUI_D3D12), Vulkan on Linux (CUI_VULKAN), Metal on macOS (CUI_METAL). Also CUI_RENDERER=gpu, or its name */
@@ -88,6 +90,8 @@ typedef struct cui_app_desc {
     bool continuous;            /* render every frame even when idle (games, video) */
     bool no_vsync;              /* OpenGL: do not wait for the display; frames are capped at 120 Hz or the refresh rate */
     bool hidden;                /* create the window hidden (tests) */
+    bool full_redraw;           /* draw and present the whole window every frame */
+    bool damage_tracking;       /* on unless full_redraw; kept for programs that set it, and it then wins */
     cui_renderer_kind renderer;
     cui_theme_mode theme;
     cui_accent accent;
@@ -128,6 +132,10 @@ CUI_API void cui_app_destroy(cui_app *app);
  * called. */
 CUI_API bool cui_app_frame(cui_app *app);
 CUI_API cui_ctx *cui_app_ui(cui_app *app);
+
+/* What damage tracking has drawn so far. False, and out left alone, when the app does not track
+ * damage (full_redraw, or the software renderer). */
+CUI_API bool cui_app_damage_stats(cui_app *app, struct cui_damage_stats *out);
 
 /* Creates the app, calls frame() until the window closes, destroys it. */
 CUI_API int cui_app_run(const cui_app_desc *desc, void (*frame)(cui_ctx *ui, void *user), void *user);

@@ -6,40 +6,179 @@ The dismissed code was removed on 2026-11-17 and was never committed.
 
 ## Adopted
 
+### Dirty tracking
+
+**What it is.** Only the box that changed since the last frame is drawn and presented, and nothing when nothing changed; on by default, built on 2026-12-02.
+
+**One thing changing.** `cui_gpu_bench_animators`: the original vertices, records, and records with dirty tracking, mean of 15 alternated pinned runs across all six machines on 2026-12-14. WebGL 2 rows include the whole browser. The 12900KF-2080Ti-Win native GPU column uses direct GPU timestamps in ms per scripted frame instead of the noisy Windows busy counter.
+
+| Machine | Renderer | Build | App CPU % | GPU busy % / ms | Peak RAM MB | GPU memory MB |
+|---|---|---|---|---|---|---|
+| HX370-890M-Arch | Vulkan | original | 4.7 | 4.3 | 106 | 37.5 |
+|  |  | records | 4.6 | 4.4 | 106 | 37.6 |
+|  |  | records + dirty tracking | 4.2 | 0.96 | 107 | 37.5 |
+|  | OpenGL | original | 4.8 | 4.3 | 161 | 53.0 |
+|  |  | records | 5.0 | 4.4 | 160 | 53.0 |
+|  |  | records + dirty tracking | 4.3 | 0.87 | 161 | 53.0 |
+|  | WebGL 2 | original | 21.1 | 3.9 | 472 | 163.3 |
+|  |  | records | 21.6 | 4.0 | 468 | 163.7 |
+|  |  | records + dirty tracking | 19.8 | 2.2 | 469 | 157.8 |
+| C7-350-Fedora | Vulkan | original | 2.6 | 4.2 | 60 | 74.1 |
+|  |  | records | 2.6 | 4.2 | 60 | 76.1 |
+|  |  | records + dirty tracking | 2.1 | 0.32 | 60 | 76.1 |
+|  | OpenGL | original | 2.9 | 4.3 | 61 | 35.6 |
+|  |  | records | 2.5 | 4.3 | 62 | 33.6 |
+|  |  | records + dirty tracking | 2.0 | 0.31 | 62 | 31.7 |
+|  | WebGL 2 | original | 16.6 | 6.6 | 607 | 92.5 |
+|  |  | records | 16.2 | 6.7 | 607 | 88.3 |
+|  |  | records + dirty tracking | 12.3 | 2.6 | 607 | 80.2 |
+| 5950X-6650XT-Win | Direct3D 12 | original | 2.9 | 3.8 | 61 | 18.9 |
+|  |  | records | 2.8 | 3.7 | 61 | 18.9 |
+|  |  | records + dirty tracking | 2.3 | 1.7 | 60 | 18.9 |
+|  | OpenGL | original | 4.4 | 2.2 | 95 | 31.7 |
+|  |  | records | 3.8 | 2.3 | 99 | 35.7 |
+|  |  | records + dirty tracking | 3.1 | 1.2 | 96 | 34.2 |
+|  | WebGL 2 | original | 19.8 | 3.0 | 895 | 98.7 |
+|  |  | records | 18.7 | 2.7 | 898 | 128.8 |
+|  |  | records + dirty tracking | 15.2 | 1.3 | 897 | 150.5 |
+| 12900KF-2080Ti-Win | Direct3D 12 | original | 2.0 | 0.083 ms | 87 | 45.8 |
+|  |  | records | 2.0 | 0.083 ms | 87 | 45.8 |
+|  |  | records + dirty tracking | 1.7 | 0.006 ms | 86 | 45.8 |
+|  | OpenGL | original | 2.6 | 0.077 ms | 71 | 46.8 |
+|  |  | records | 2.5 | 0.062 ms | 67 | 44.3 |
+|  |  | records + dirty tracking | 2.2 | 0.030 ms | 67 | 54.5 |
+|  | WebGL 2 | original | 13.8 | 0.76 | 894 | 142.0 |
+|  |  | records | 13.4 | 0.70 | 888 | 146.6 |
+|  |  | records + dirty tracking | 11.3 | 0.30 | 885 | 220.2 |
+| A18Pro-A18Pro-macOS | Metal | original | 12.6 | 33.7 | 89 | n/a |
+|  |  | records | 12.3 | 35.7 | 88 | n/a |
+|  |  | records + dirty tracking | 9.3 | 12.4 | 88 | n/a |
+|  | OpenGL | original | 13.6 | 44.0 | 91 | n/a |
+|  |  | records | 13.2 | 46.6 | 90 | n/a |
+|  |  | records + dirty tracking | 10.2 | 15.6 | 91 | n/a |
+| M5-M5-macOS | Metal | original | 7.5 | 17.4 | 91 | n/a |
+|  |  | records | 7.3 | 17.0 | 90 | n/a |
+|  |  | records + dirty tracking | 6.0 | 3.1 | 90 | n/a |
+|  | OpenGL | original | 9.3 | 26.9 | 93 | n/a |
+|  |  | records | 9.2 | 27.3 | 92 | n/a |
+|  |  | records + dirty tracking | 7.0 | 10.6 | 93 | n/a |
+|  | WebGL 2 | original | 16.1 | 15.8 | 1020 | n/a |
+|  |  | records | 16.3 | 15.8 | 1012 | n/a |
+|  |  | records + dirty tracking | 12.8 | 7.0 | 1025 | n/a |
+
+GPU load falls 45% to 93% (55% to 93% native, including −82.5% on M5-M5-macOS Metal and −93.0% on 12900KF-2080Ti-Win Direct3D 12) and CPU is lower on every one of the 17 renderer paths (−6% to −30%).
+
+**Most of the window changing.** `cui_gpu_bench_full`: the gallery clicked, scrolled and resized; mean of 15 alternated pinned runs across all six machines on 2026-12-14.
+
+| Machine | Renderer | Build | App CPU % | GPU busy % / ms | Peak RAM MB | GPU memory MB |
+|---|---|---|---|---|---|---|
+| HX370-890M-Arch | Vulkan | original | 6.1 | 2.9 | 114 | 48.3 |
+|  |  | records | 6.0 | 2.9 | 114 | 48.3 |
+|  |  | records + dirty tracking | 6.2 | 2.7 | 116 | 48.3 |
+|  | OpenGL | original | 6.8 | 3.9 | 170 | 66.3 |
+|  |  | records | 6.8 | 3.9 | 172 | 68.3 |
+|  |  | records + dirty tracking | 6.5 | 3.7 | 172 | 68.3 |
+|  | WebGL 2 | original | 28.3 | 3.9 | 497 | 186.5 |
+|  |  | records | 27.5 | 4.0 | 493 | 190.4 |
+|  |  | records + dirty tracking | 27.8 | 4.0 | 493 | 183.6 |
+| C7-350-Fedora | Vulkan | original | 2.8 | 2.5 | 60 | 84.1 |
+|  |  | records | 2.8 | 2.5 | 60 | 84.2 |
+|  |  | records + dirty tracking | 2.8 | 2.4 | 60 | 84.2 |
+|  | OpenGL | original | 3.7 | 3.8 | 67 | 311.0 |
+|  |  | records | 3.7 | 3.8 | 67 | 299.2 |
+|  |  | records + dirty tracking | 3.6 | 3.6 | 68 | 213.3 |
+|  | WebGL 2 | original | 24.8 | 6.3 | 632 | 148.5 |
+|  |  | records | 24.8 | 6.5 | 631 | 146.9 |
+|  |  | records + dirty tracking | 25.4 | 6.8 | 633 | 142.7 |
+| 5950X-6650XT-Win | Direct3D 12 | original | 5.4 | 2.4 | 71 | 21.7 |
+|  |  | records | 5.3 | 2.4 | 70 | 23.6 |
+|  |  | records + dirty tracking | 5.1 | 1.9 | 70 | 22.5 |
+|  | OpenGL | original | 6.7 | 2.5 | 108 | 58.1 |
+|  |  | records | 6.4 | 2.6 | 107 | 62.8 |
+|  |  | records + dirty tracking | 6.3 | 2.5 | 108 | 72.2 |
+|  | WebGL 2 | original | 28.1 | 2.9 | 986 | 299.5 |
+|  |  | records | 28.1 | 2.9 | 990 | 298.5 |
+|  |  | records + dirty tracking | 27.1 | 2.6 | 989 | 293.5 |
+| 12900KF-2080Ti-Win | Direct3D 12 | original | 4.8 | 0.079 ms | 103 | 54.3 |
+|  |  | records | 4.6 | 0.076 ms | 103 | 54.3 |
+|  |  | records + dirty tracking | 4.5 | 0.047 ms | 102 | 54.3 |
+|  | OpenGL | original | 5.7 | 0.075 ms | 101 | 59.3 |
+|  |  | records | 5.5 | 0.060 ms | 90 | 60.1 |
+|  |  | records + dirty tracking | 6.0 | 0.079 ms | 91 | 70.1 |
+|  | WebGL 2 | original | 26.2 | 0.93 | 981 | 353.1 |
+|  |  | records | 24.1 | 0.91 | 985 | 346.8 |
+|  |  | records + dirty tracking | 24.6 | 0.95 | 985 | 352.9 |
+| A18Pro-A18Pro-macOS | Metal | original | 29.3 | 34.8 | 115 | n/a |
+|  |  | records | 29.0 | 35.9 | 110 | n/a |
+|  |  | records + dirty tracking | 29.9 | 35.1 | 110 | n/a |
+|  | OpenGL | original | 27.3 | 42.8 | 125 | n/a |
+|  |  | records | 27.2 | 44.4 | 112 | n/a |
+|  |  | records + dirty tracking | 27.5 | 42.4 | 113 | n/a |
+| M5-M5-macOS | Metal | original | 20.5 | 17.9 | 116 | n/a |
+|  |  | records | 20.4 | 16.9 | 111 | n/a |
+|  |  | records + dirty tracking | 20.8 | 17.6 | 112 | n/a |
+|  | OpenGL | original | 21.9 | 24.5 | 127 | n/a |
+|  |  | records | 21.9 | 25.2 | 114 | n/a |
+|  |  | records + dirty tracking | 22.1 | 24.5 | 115 | n/a |
+|  | WebGL 2 | original | 22.5 | 14.4 | 1068 | n/a |
+|  |  | records | 22.7 | 14.4 | 1061 | n/a |
+|  |  | records + dirty tracking | 22.0 | 14.5 | 1069 | n/a |
+
+Native CPU is level or up to 5.5% lower (within +5.6% on 12900KF-2080Ti-Win OpenGL and +2.0% on A18Pro-A18Pro-macOS Metal, where the display clamped the window to 10 of 13 requested resize sizes in every build), and native GPU is level or up to 41% lower (Direct3D 12 on 12900KF-2080Ti-Win, −24% on 5950X-6650XT-Win Direct3D 12, −6% to −7% on Linux Vulkan and OpenGL). WebGL 2 full is within −8% to +8% GPU busy across the five browser paths. On C7-350-Fedora OpenGL, peak GTT memory during 60 Hz resize drags varies widely across all three builds because Mesa's `iris` driver holds exported Wayland dma-buf backbuffers on a one-second free list. The Windows OpenGL rows above already include the retained renderbuffer and deferred-resize change below (cutting peak Full GPU memory from 91.0 to 72.2 MB on 5950X-6650XT-Win and from 79.0 to 70.1 MB on 12900KF-2080Ti-Win, and Animators from 63.7 to 54.5 MB).
+
+**Drawing into the window's buffers.** Vulkan and Direct3D 12 draw what changed straight into the window's buffers and keep no picture; GPU busy %, then GPU memory MB, old → new, mean of 8 runs:
+
+| Machine | Renderer | animators | full |
+|---|---|---|---|
+| C7-350-Fedora | Vulkan | 0.35 → 0.31, 82.1 → 76.1 | 2.37 → 2.25, 90.2 → 84.2 |
+| 5950X-6650XT-Win | Direct3D 12 | 1.67 → 1.64, 23.5 → 18.9 | 1.76 → 1.78, 30.2 → 23.9 |
+| 12900KF-2080Ti-Win | Direct3D 12 | 0.46 → 0.36, 54.3 → 45.1 | 1.36 → 1.38, 65.1 → 53.9 |
+
+GPU memory is 7% to 21% lower and GPU time level or up to 23% lower.
+
+### OpenGL by the back buffer's age
+
+**What it is.** Where the system tells a back buffer's age (`EGL_EXT_buffer_age`, `GLX_EXT_buffer_age`), OpenGL draws straight into the back buffer and keeps no picture; built on 2026-12-09.
+
+**Results.** OpenGL on the two Linux machines, kept picture to buffer age, mean of 8 runs (15 for the full bench).
+
+| Machine | Bench | App CPU % | GPU busy % | GPU memory MB |
+|---|---|---|---|---|
+| HX370-890M-Arch | animators | 3.7 to 3.7 | 1.78 to 1.33 | 46.1 to 46.1 |
+|  | full | 4.6 to 4.4 | 3.77 to 3.70 | 87.3 to 61.6 |
+| C7-350-Fedora | animators | 2.0 to 2.0 | 1.10 to 0.31 | 39.8 to 31.8 |
+|  | full | 3.5 to 3.4 | 3.62 to 3.46 | 195.6 to 193.8 |
+
+GPU time is 2% to 72% lower and the picture's memory is gone; Windows and macOS tell no age and keep the picture.
+
+### OpenGL retained renderbuffer and deferred resize
+
+**What it is.** On platforms without buffer age (Windows and macOS), OpenGL stores its kept picture in an `RGBA8` renderbuffer instead of a `GL_TEXTURE_2D`, draws full-frame resizes directly into the window framebuffer, and resizes the renderbuffer only when partial redraws need it again; built on 2026-12-13.
+
+**Results.** Paired OpenGL comparison (kept texture → deferred renderbuffer), mean of 5 alternated runs on 2026-12-13 (12 pairs for 12900KF-2080Ti-Win animators; 15 pairs for C7-350-Fedora full).
+
+| Machine | Bench | App CPU % | GPU busy % / ms | GPU memory MB |
+|---|---|---|---|---|
+| 5950X-6650XT-Win | animators | 3.2 → 3.2 | 1.19 → 1.20 | 34.2 → 34.2 |
+|  | full | 6.1 → 6.2 | 2.53 → 2.60 | 91.0 → 69.8 |
+| 12900KF-2080Ti-Win | animators | 2.2 → 2.2 | 0.031 → 0.031 ms | 63.7 → 54.5 |
+|  | full | 6.9 → 5.7 | 0.073 → 0.072 ms | 79.0 → 69.2 |
+| HX370-890M-Arch | animators | 2.8 → 2.9 | 0.58 → 0.63 | 53.0 → 53.0 |
+|  | full | 4.5 → 4.7 | 3.45 → 3.57 | 68.3 → 68.3 |
+| C7-350-Fedora | animators | 1.9 → 1.9 | 0.31 → 0.31 | 31.6 → 31.6 |
+|  | full | 3.4 → 3.4 | 3.48 → 3.48 | 172.2 → 206.1 |
+| A18Pro-A18Pro-macOS | animators | 10.1 → 10.2 | 15.1 → 15.1 | n/a |
+|  | full | 26.5 → 26.5 | 41.8 → 41.3 | n/a |
+| M5-M5-macOS | animators | 7.5 → 7.3 | 11.0 → 10.5 | n/a |
+|  | full | 21.3 → 21.4 | 24.3 → 24.3 | n/a |
+
+Peak Windows OpenGL GPU memory fell in every pair: −23.2% on 5950X-6650XT-Win full (5/5), −12.4% on 12900KF-2080Ti-Win full (5/5, with CPU also −16.6%), and −14.4% on 12900KF-2080Ti-Win animators (12/12), leaving GPU timestamps unchanged. Linux uses buffer age and allocates no kept renderbuffer; the C7-350-Fedora full GTT spread is Mesa `iris`'s dma-buf free list.
+
 ### Records for shapes, lines and arcs
 
 **What it is.** One 40-byte record per rounded rect, shadow, image, glyph, line segment and arc (now how CUI draws every such shape), drawn by the vertices' own shader in the same order, built on 2026-12-02.
 
-**Gallery.** `cui_gpu_bench`, vertices against records, mean of 15 alternated pinned runs on 2026-12-14. The 12900KF-2080Ti-Win GPU column uses direct GPU timestamps in ms per scripted frame instead of the noisy Windows busy counter.
-
-| Machine | Renderer | Path | App CPU % | GPU busy % / ms | Peak RAM MB | GPU memory MB |
-|---|---|---|---|---|---|---|
-| HX370-890M-Arch | Vulkan | vertices | 6.1 | 2.9 | 114 | 48.3 |
-|  |  | records | 6.0 | 2.9 | 114 | 48.3 |
-|  | OpenGL | vertices | 6.8 | 3.9 | 170 | 66.3 |
-|  |  | records | 6.8 | 3.9 | 172 | 68.3 |
-| C7-350-Fedora | Vulkan | vertices | 2.8 | 2.5 | 60 | 84.1 |
-|  |  | records | 2.8 | 2.5 | 60 | 84.2 |
-|  | OpenGL | vertices | 3.7 | 3.8 | 67 | 311.0 |
-|  |  | records | 3.7 | 3.8 | 67 | 299.2 |
-| 5950X-6650XT-Win | Direct3D 12 | vertices | 5.4 | 2.4 | 71 | 21.7 |
-|  |  | records | 5.3 | 2.4 | 70 | 23.6 |
-|  | OpenGL | vertices | 6.7 | 2.5 | 108 | 58.1 |
-|  |  | records | 6.4 | 2.6 | 107 | 62.8 |
-| 12900KF-2080Ti-Win | Direct3D 12 | vertices | 4.8 | 0.079 ms | 103 | 54.3 |
-|  |  | records | 4.6 | 0.076 ms | 103 | 54.3 |
-|  | OpenGL | vertices | 5.7 | 0.075 ms | 101 | 59.3 |
-|  |  | records | 5.5 | 0.060 ms | 90 | 60.1 |
-| A18Pro-A18Pro-macOS | Metal | vertices | 29.3 | 34.8 | 115 | n/a |
-|  |  | records | 29.0 | 35.9 | 110 | n/a |
-|  | OpenGL | vertices | 27.3 | 42.8 | 125 | n/a |
-|  |  | records | 27.2 | 44.4 | 112 | n/a |
-| M5-M5-macOS | Metal | vertices | 20.5 | 17.9 | 116 | n/a |
-|  |  | records | 20.4 | 16.9 | 111 | n/a |
-|  | OpenGL | vertices | 21.9 | 24.5 | 127 | n/a |
-|  |  | records | 21.9 | 25.2 | 114 | n/a |
-
-Records cost what vertices cost or less: CPU is level or up to 4.6% lower and GPU is within 4% (20.2% lower GPU time on 12900KF-2080Ti-Win OpenGL, 5.5% lower on M5-M5-macOS Metal, and 3.7% lower on 12900KF-2080Ti-Win Direct3D 12). On A18Pro-A18Pro-macOS the display clamped the window to 10 of 13 requested resize sizes in every build.
+**Gallery.** Vertices against records are the original and records rows of the full bench table under [Dirty tracking](#dirty-tracking): CPU is level or up to 4.6% lower and GPU is within 4% (20.2% lower GPU time on 12900KF-2080Ti-Win OpenGL, 5.5% lower on M5-M5-macOS Metal, and 3.7% lower on 12900KF-2080Ti-Win Direct3D 12).
 
 **Arcs and lines.** Milliseconds per frame for 100 copies of 432 arcs, 30 zigzag lines or 30 smooth curves, old records (arcs as chords) against new, on 2026-12-02.
 
@@ -159,6 +298,8 @@ Baselines for the second table: compositor CPU 0.19 (5950X-6650XT-Win), 0.87 (M5
 Not established: whether it gains with far more shapes than these sessions draw (the gallery's fullest pages are a few thousand), and why OpenGL took more memory with it.
 
 ### Partial redraw
+
+Superseded by [Dirty tracking](#dirty-tracking), which draws only what changed in every renderer.
 
 **What it was.** The instanced renderers drew and presented only what had changed. Each frame's shape records were hashed in draw order into 32 pixel tiles; differing tiles became one box (four at first), and a frame that changed nothing was neither drawn nor presented. A back buffer two or three frames old was brought up to date by clearing and drawing the boxes it had missed. Direct3D 12 used `Present1` with dirty rectangles on a flip-sequential swapchain, Vulkan `VK_KHR_incremental_present`, and OpenGL drew into a texture it kept. It was off unless asked for.
 

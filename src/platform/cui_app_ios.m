@@ -593,3 +593,5 @@ void cui__plat_shutdown(cui_app *app) {
 }
 
 #pragma clang diagnostic pop
+
+CUI__PLAT_NO_SURFACES

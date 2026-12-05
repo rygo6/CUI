@@ -67,6 +67,8 @@ cui_font_set_role(ui, CUI_FONT_ICONS, all);
 cui_icon(ui, "\xee\x80\x83", 16, CUI_COLOR_FOREGROUND);   /* U+E003 as UTF-8 */
 ```
 
+For an icon font kept beside `CUI_FONT_ICONS` (drawn with `cui_draw_text` or as a fallback), call `cui_font_set_icon(ui, font, true)` so its glyphs sit in a `size` by `size` box with no tracking, kerning or text gamma, as the built-in icons do.
+
 To change the embedded set, edit the list in `tools/build_fonts.py` and run:
 
 ```sh

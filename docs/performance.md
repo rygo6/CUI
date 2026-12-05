@@ -22,9 +22,17 @@ Other options: `--storm` (a new window size and display scale every 10 frames), 
 
 A 30 second headless run of the Notes example is part of `ctest`.
 
-`cui_gpu_bench` (`tests/gpu_bench.c`) compares renderers in a real window. On each page of the gallery the pointer hovers over a control, clicks two others and scrolls the content, with one idle frame after each action. Every other page the window jumps to a new size, and four pages drag it over a second as if the corner were held. A pass is about 12 seconds, held to 60 frames a second (`--fps N`, `--fps 0` for the display's rate). `--renderer gpu|opengl|software` picks the renderer and `--uncapped` stops it waiting for the display. It reports frame times, the resize calls, CPU time, peak memory, and how many moves and clicks landed on controls. It cannot see the GPU's or the compositor's load; the [GPU comparison](#direct3d-12-vulkan-and-metal-against-opengl) samples them from outside. ctest does not run it.
+Two benches compare renderers in a real window (`tests/gpu_bench.h`), with the same options and totals.
 
-On Windows the bench counts CPU cycles (`QueryProcessCycleTime`), as the 15.6 ms process clock read one build as 2.6% to 6.9% of a core.
+`cui_gpu_bench_full` (`tests/gpu_bench_full.c`) changes most of the window in most frames. On each page of the gallery the pointer hovers over a control, clicks two others and scrolls the content, with one idle frame after each action. Every other page the window jumps to a new size, and four pages drag it over a second as if the corner were held. A pass is about 12 seconds, held to 60 frames a second (`--fps N`, `--fps 0` for the display's rate). `--renderer gpu|opengl|software` picks the renderer and `--uncapped` stops it waiting for the display. It reports frame times, the resize calls, CPU time, peak memory, and how many moves and clicks landed on controls. It cannot see the GPU's or the compositor's load; the [GPU comparison](#direct3d-12-vulkan-and-metal-against-opengl) samples them from outside. ctest does not run it.
+
+`cui_gpu_bench_animators` (`tests/gpu_bench_animators.c`) changes one small thing at a time (a caret, a spinner, a hover, a scroll), about 17 seconds.
+
+Both run with the site's WebGL 2 renderer. Build `tests/gpu_bench_web.c` and open `gpu_bench_web.html` beside the site's `js` directory with `?bench=animators` or `?bench=full`.
+
+On Windows the benches count CPU cycles (`QueryProcessCycleTime`), as the 15.6 ms process clock read one build as 2.6% to 6.9% of a core.
+
+`cui_test_dirty_rect --window` (`tests/test_dirty_rect.c`) uses one app window 20 ways and prints what each costs; without `--window`, as ctest runs it, it checks every partly drawn frame against the frame drawn whole.
 
 ## Results
 
@@ -67,7 +75,7 @@ The same person driving a real X11 window through XTest for 5 minutes at 1280×8
 
 Mixer and Pulse animate all the time, so leaving them alone does not make them cheaper; they run at a steady 60 frames a second (99th percentile frame interval 17.0 ms). Pulse redraws over 40% of its window every frame. Left alone, the other apps draw only when the caret blinks or a timer is due.
 
-The machine has no GPU. Through OpenGL on Mesa's llvmpipe, which draws on the CPU, the same Notes, Mail and Studio runs took 27 to 35% of a core and about 105 MB (most of it the driver), ten times the software renderer. The default renderer therefore picks software when the OpenGL driver reports a software rasterizer (llvmpipe, softpipe, SwiftShader, Microsoft Basic Render and others); `CUI_RENDERER=opengl` overrides it. With a real GPU OpenGL is the better choice and stays the default.
+The machine has no GPU. Through OpenGL on Mesa's llvmpipe, which draws on the CPU, the same Notes, Mail and Studio runs took 27 to 35% of a core and about 105 MB (most of it the driver), ten times the software renderer. The default renderer therefore picks software when the OpenGL driver reports a software rasterizer (llvmpipe, softpipe, SwiftShader, Microsoft Basic Render and others); `CUI_RENDERER=opengl` overrides it. With a real GPU the platform's GPU renderer (where built) or OpenGL is used by default.
 
 ### Speed
 
@@ -116,7 +124,7 @@ Ten simulated minutes of each app, run one at a time on an otherwise idle machin
 
 - **Nothing happens without a reason.** With no input and nothing animating, `cui_needs_redraw` is false and the loop sleeps. Components that wait (the caret, tooltips, toasts) set `cui_next_wakeup`, and `cui_request_wakeup` does the same for an app's own timers.
 - **Animation runs at the display's rate.** An animating window draws one frame per refresh (the rate comes from the system, 60 when it cannot tell). With OpenGL the swap waits for the display; when it does not (software OpenGL, vsync forced off by a driver setting), and with the software renderer, frames are paced by the clock. Events that arrive in between are taken in without starting a frame early.
-- **Only what changed is drawn** by the software renderer: 64 pixel tiles are hashed from the triangles over them, and only tiles whose hash changed, or whose triangles sample a part of a texture that was written, are drawn again. A frame with no change draws nothing.
+- **Only what changed is drawn.** Damage tracking (`cui_damage_track`) redraws only the changed rectangle in the GPU and OpenGL renderers and skips unchanged frames altogether (`cui_app_desc.full_redraw` turns it off); the software renderer hashes 64 pixel tiles and redraws only tiles whose hash changed or whose triangles sample a written texture region.
 - **State lives as long as it is useful.** Every node with an id keeps last frame's rectangle; such entries go after 30 frames unused, state with data after about five seconds. Hover fades and buttons take no state until they are touched, and the table packs itself after a burst.
 - **Buffers come back down.** The glyph atlas moves the glyphs drawn lately into a smaller atlas when they fit; the emoji texture goes when no emoji has been drawn for 600 frames; and the per-frame buffers (vertices, indices, commands, instances, nodes, the frame arena) shrink when they have been four times bigger than needed for 600 frames.
 - **Steady frames allocate almost nothing.** After warm-up the apps above make a few hundredths of an allocation per frame, mostly new state for things that came into view.
@@ -125,30 +133,35 @@ Ten simulated minutes of each app, run one at a time on an otherwise idle machin
 
 The GPU renderers (`cui_gpu_*`) draw the same shapes with the same shader as OpenGL; they differ in how the picture reaches the compositor.
 
-**How it was run.** `cui_gpu_bench`, the gallery at 60 frames a second, mean of 15 alternated runs per renderer on 2026-12-14, pinned to performance cores; macOS gives only the whole GPU's busy figure, and 12900KF-2080Ti-Win uses direct GPU timestamps in ms per scripted frame.
+**How it was run.** `cui_gpu_bench_full`, the gallery at 60 frames a second, mean of 15 alternated runs per renderer on 2026-12-14, pinned to performance cores; macOS gives only the whole GPU's busy figure, 12900KF-2080Ti-Win native rows use direct GPU timestamps in ms per scripted frame, and WebGL 2 rows are a browser's whole cost.
 
 | Machine | Renderer | App CPU % | GPU busy % / ms | Peak RAM MB | GPU memory MB |
 |---|---|---|---|---|---|
-| HX370-890M-Arch | Vulkan | 6.0 | 2.9 | 114 | 48.3 |
-|  | OpenGL | 6.8 | 3.9 | 172 | 68.3 |
-| C7-350-Fedora | Vulkan | 2.8 | 2.5 | 60 | 84.2 |
-|  | OpenGL | 3.7 | 3.8 | 67 | 299.2 |
-| 5950X-6650XT-Win | Direct3D 12 | 5.3 | 2.4 | 70 | 23.6 |
-|  | OpenGL | 6.4 | 2.6 | 107 | 62.8 |
-| 12900KF-2080Ti-Win | Direct3D 12 | 4.6 | 0.076 ms | 103 | 54.3 |
-|  | OpenGL | 5.5 | 0.060 ms | 90 | 60.1 |
-| A18Pro-A18Pro-macOS | Metal | 29.0 | 35.9 | 110 | n/a |
-|  | OpenGL | 27.2 | 44.4 | 112 | n/a |
-| M5-M5-macOS | Metal | 20.4 | 16.9 | 111 | n/a |
-|  | OpenGL | 21.9 | 25.2 | 114 | n/a |
+| HX370-890M-Arch | Vulkan | 6.2 | 2.7 | 116 | 48.3 |
+|  | OpenGL | 6.5 | 3.7 | 172 | 68.3 |
+|  | WebGL 2 | 27.8 | 4.0 | 493 | 183.6 |
+| C7-350-Fedora | Vulkan | 2.8 | 2.4 | 60 | 84.2 |
+|  | OpenGL | 3.6 | 3.6 | 68 | 213.3 |
+|  | WebGL 2 | 25.4 | 6.8 | 633 | 142.7 |
+| 5950X-6650XT-Win | Direct3D 12 | 5.1 | 1.9 | 70 | 22.5 |
+|  | OpenGL | 6.3 | 2.5 | 108 | 72.2 |
+|  | WebGL 2 | 27.1 | 2.6 | 989 | 293.5 |
+| 12900KF-2080Ti-Win | Direct3D 12 | 4.5 | 0.047 ms | 102 | 54.3 |
+|  | OpenGL | 6.0 | 0.079 ms | 91 | 70.1 |
+|  | WebGL 2 | 24.6 | 1.0 | 985 | 352.9 |
+| A18Pro-A18Pro-macOS | Metal | 29.9 | 35.1 | 110 | n/a |
+|  | OpenGL | 27.5 | 42.4 | 113 | n/a |
+| M5-M5-macOS | Metal | 20.8 | 17.6 | 112 | n/a |
+|  | OpenGL | 22.1 | 24.5 | 115 | n/a |
+|  | WebGL 2 | 22.0 | 14.5 | 1069 | n/a |
 
-The GPU renderer takes less CPU than OpenGL everywhere except A18Pro-A18Pro-macOS (7% more) and holds less GPU memory on every measured Linux and Windows machine.
+The GPU renderer takes less CPU than OpenGL everywhere except A18Pro-A18Pro-macOS (9% more), uses less GPU time on every machine, and holds less GPU memory on every measured Linux and Windows machine.
 
 **Summary**
 
-- Every GPU renderer takes less CPU than OpenGL except Metal on A18Pro-A18Pro-macOS (29.0% against 27.2%), and uses less GPU busy time on five of six machines (macOS reports the whole GPU, including the compositor).
-- The GPU renderers hold less GPU memory on every measured Linux and Windows machine (23.6 to 84.2 MB against 60.1 to 299.2 MB) and lower peak RAM on five of the six machines.
+- Every native GPU renderer takes less CPU than OpenGL except Metal on A18Pro-A18Pro-macOS (29.9% against 27.5%), and uses less GPU time or busy share on every machine (macOS reports the whole GPU, including the compositor).
+- The native GPU renderers hold less GPU memory on every measured Linux and Windows machine (22.5 to 84.2 MB against 68.3 to 213.3 MB) and lower peak RAM on five of the six machines.
 
-To add a machine, run each renderer as above (`cui_gpu_bench --renderer software|opengl|gpu --quiet`), sample the GPU, and add its rows. `CUI_GPU=<part of an adapter's name>` picks the adapter for Direct3D 12 and Vulkan; OpenGL uses the driver's choice.
+To add a machine, run each renderer as above (`cui_gpu_bench_full --renderer software|opengl|gpu --quiet`), sample the GPU, and add its rows. `CUI_GPU=<part of an adapter's name>` picks the adapter for Direct3D 12 and Vulkan; OpenGL uses the driver's choice.
 
 What was tried alongside this is in [Performance experiments](performance-experiments.md).

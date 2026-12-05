@@ -1121,6 +1121,15 @@ void cui_image_update(cui_ctx *ui, cui_texture tex, int x, int y, int w, int h, 
         for (int row = 0; row < h; row++)
             ui->renderer.texture_update(ui->renderer.user, tex, x, y + row, w, 1, src + (size_t)row * (size_t)stride, packed);
     }
+    cui_texture *list = ui->in_frame ? ui->tex_frame : ui->tex_dirty;
+    uint8_t *cnt = ui->in_frame ? &ui->tex_frame_n : &ui->tex_dirty_n;
+    bool *all = ui->in_frame ? &ui->tex_frame_all : &ui->tex_dirty_all;
+    bool seen = *all;
+    for (uint8_t i = 0; !seen && i < *cnt; i++) seen = list[i] == tex;
+    if (!seen) {
+        if (*cnt < CUI_COUNTOF(ui->tex_dirty)) list[(*cnt)++] = tex;
+        else *all = true;
+    }
     cui_request_redraw(ui);
 }
 

@@ -536,3 +536,5 @@ void android_main(struct android_app *state) {
     cui__android_activity = state;
     main(0, NULL);
 }
+
+CUI__PLAT_NO_SURFACES
