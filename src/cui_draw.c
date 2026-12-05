@@ -26,8 +26,188 @@ static cui_draw_cmd *cui__cmd_of(cui_ctx *ui, bool instanced) {
 
 static cui_draw_cmd *cui__cmd(cui_ctx *ui) { return cui__cmd_of(ui, false); }
 
+/* ---- surfaces: zones of the window with a draw list of their own ---- */
+
+static cui_draw_buf cui__buf_of(const cui_draw_list *dl) {
+    cui_draw_buf b = { dl->vtx, dl->vtx_count, dl->vtx_cap, dl->idx, dl->idx_count, dl->idx_cap,
+                       dl->cmd, dl->cmd_count, dl->cmd_cap, dl->inst, dl->inst_count, dl->inst_cap };
+    return b;
+}
+
+/* Makes buffer `to` (0: the window, 1 + slot: a surface) the one shapes go into. */
+static void cui__use_buf(cui_ctx *ui, int to) {
+    if (to == ui->dbuf) return;
+    cui_draw_list *dl = &ui->dl;
+    ui->dbufs[ui->dbuf] = cui__buf_of(dl);
+    cui_draw_buf b = ui->dbufs[to];
+    dl->vtx = b.vtx; dl->vtx_count = b.vtx_count; dl->vtx_cap = b.vtx_cap;
+    dl->idx = b.idx; dl->idx_count = b.idx_count; dl->idx_cap = b.idx_cap;
+    dl->cmd = b.cmd; dl->cmd_count = b.cmd_count; dl->cmd_cap = b.cmd_cap;
+    dl->inst = b.inst; dl->inst_count = b.inst_count; dl->inst_cap = b.inst_cap;
+    ui->dbuf = to;
+}
+
+void cui__surface_push(cui_ctx *ui, cui_id id, cui_rect r) {
+    if (ui->dbuf_depth >= CUI_COUNTOF(ui->dbuf_stack)) return;
+    /* whole points, so that a system that places surfaces in points puts it where it was drawn */
+    float x0 = floorf(r.x), y0 = floorf(r.y), x1 = ceilf(r.x + r.w), y1 = ceilf(r.y + r.h);
+    x0 = CUI_MAX(x0, 0); y0 = CUI_MAX(y0, 0); x1 = CUI_MIN(x1, ceilf(ui->vw)); y1 = CUI_MIN(y1, ceilf(ui->vh));
+    int slot = -1, same = 0;
+    for (int i = 0; i < CUI_SURFACES; i++) same += ui->surf[i].used && ui->surf[i].base == id;
+    cui_id base = id;
+    if (same && id) { uint32_t key[2] = { id, (uint32_t)same }; id = cui__hash(key, sizeof key, 0x5f3759df); }   /* the same id again this frame: another surface, the same one every frame */
+    for (int i = 0; i < CUI_SURFACES && id; i++) if (ui->surf[i].id == id) { slot = i; break; }
+    for (int i = 0; i < CUI_SURFACES && slot < 0 && id; i++) if (!ui->surf[i].id) slot = i;
+    if (x1 <= x0 || y1 <= y0) slot = -1;
+    ui->dbuf_stack[ui->dbuf_depth++] = ui->dbuf;
+    cui_rect zone = { x0, y0, x1 - x0, y1 - y0 };
+    cui_push_clip(ui, slot < 0 ? r : zone);
+    if (slot < 0) return;   /* no room for another, or nothing of it in the window: drawn where it is */
+    cui__surface *sf = &ui->surf[slot];
+    float s = ui->scale;
+    sf->id = id; sf->base = base; sf->used = true; sf->order = ui->surf_order++;
+    sf->x = (int)(x0 * s + 0.5f); sf->y = (int)(y0 * s + 0.5f);
+    sf->w = (int)(x1 * s + 0.5f) - sf->x; sf->h = (int)(y1 * s + 0.5f) - sf->y;
+    cui__use_buf(ui, 1 + slot);
+}
+
+void cui__surface_pop(cui_ctx *ui) {
+    if (ui->dbuf_depth <= 0) return;
+    cui_pop_clip(ui);
+    cui__use_buf(ui, ui->dbuf_stack[--ui->dbuf_depth]);
+}
+
+void cui_surface_begin(cui_ctx *ui, const char *id, cui_rect rect) { cui__surface_push(ui, cui__hash_str(id, 0x5f3759df), rect); }
+void cui_surface_end(cui_ctx *ui) { cui__surface_pop(ui); }
+
+bool cui_get_surface(cui_ctx *ui, int slot, cui_surface *out) {
+    if (slot < 0 || slot >= CUI_SURFACES || !ui->surf[slot].used) return false;
+    const cui__surface *sf = &ui->surf[slot];
+    if (out) { out->id = sf->id; out->x = sf->x; out->y = sf->y; out->w = sf->w; out->h = sf->h; out->order = sf->order; out->draw = &ui->surf_data[slot]; }
+    return true;
+}
+
+const cui_draw_data *cui_get_draw_data(cui_ctx *ui) { return &ui->draw_data; }
+
+static void cui__instance_move(cui_instance *in, int dx, int dy) {   /* dx, dy in quarter pixels */
+    in->x0 = (int16_t)(in->x0 + dx); in->x1 = (int16_t)(in->x1 + dx);
+    in->y0 = (int16_t)(in->y0 + dy); in->y1 = (int16_t)(in->y1 + dy);
+    if (in->mode != CUI_SHADE_ARC) return;
+    in->u0 = (uint16_t)(int16_t)((int16_t)in->u0 + dx); in->v0 = (uint16_t)(int16_t)((int16_t)in->v0 + dy);   /* the arc's centre */
+}
+
+static void cui__data_of(cui_draw_data *dd, const cui_draw_buf *b) {
+    dd->vertices = b->vtx; dd->vertex_count = b->vtx_count;
+    dd->indices = b->idx; dd->index_count = b->idx_count;
+    dd->commands = b->cmd; dd->command_count = b->cmd_count;
+    dd->instances = b->inst; dd->instance_count = b->inst_count;
+}
+
+void cui__draw_finish(cui_ctx *ui) {
+    cui__use_buf(ui, 0);
+    ui->dbuf_depth = 0;
+    ui->dbufs[0] = cui__buf_of(&ui->dl);
+    cui_draw_data base;
+    memset(&base, 0, sizeof base);
+    base.width_px = (int)(ui->vw * ui->scale + 0.5f);
+    base.height_px = (int)(ui->vh * ui->scale + 0.5f);
+    base.clear_color = ui->theme.colors[CUI_TOKEN_BACKGROUND];
+    base.font_atlas = ui->atlas_tex;
+    ui->draw_data = base;
+    cui__data_of(&ui->draw_data, &ui->dbufs[0]);
+    /* the surfaces in the order they were begun in: the order they lie over the window in */
+    int order[CUI_SURFACES], count = 0;
+    for (int i = 0; i < CUI_SURFACES; i++) {
+        memset(&ui->surf_data[i], 0, sizeof ui->surf_data[i]);
+        if (!ui->surf[i].used) { ui->surf[i].id = 0; continue; }   /* a surface that was not drawn into gives its slot up */
+        int k = count++;
+        while (k > 0 && ui->surf[order[k - 1]].order > ui->surf[i].order) { order[k] = order[k - 1]; k--; }
+        order[k] = i;
+    }
+    ui->flat_stale = count > 0;
+    ui->merged_data = ui->draw_data;
+    /* each surface's own list, from its own top left corner: what is drawn into a target of its size */
+    for (int n = 0; n < count; n++) {
+        const cui__surface *sf = &ui->surf[order[n]];
+        cui_draw_buf *b = &ui->dbufs[1 + order[n]];
+        float ox = (float)sf->x, oy = (float)sf->y;
+        for (int k = 0; k < b->vtx_count; k++) { b->vtx[k].x -= ox; b->vtx[k].y -= oy; }
+        for (int k = 0; k < b->inst_count; k++) cui__instance_move(&b->inst[k], -sf->x * 4, -sf->y * 4);
+        cui_rect whole = { 0, 0, (float)sf->w, (float)sf->h };
+        for (int k = 0; k < b->cmd_count; k++) {
+            b->cmd[k].clip.x -= ox; b->cmd[k].clip.y -= oy;
+            b->cmd[k].clip = cui__rect_intersect(b->cmd[k].clip, whole);
+        }
+        cui_draw_data *dd = &ui->surf_data[order[n]];
+        *dd = base;
+        dd->width_px = sf->w; dd->height_px = sf->h;
+        cui_color none = { 0, 0, 0, 0 };
+        dd->clear_color = none;   /* clear where nothing is drawn: the window shows through */
+        cui__data_of(dd, b);
+    }
+}
+
+/* The window's list and every surface's as one list for one target: each surface's shapes put back
+ * where the surface lies, in the order the surfaces lie over the window in. A copy of the frame:
+ * for a renderer that has not learnt to take the lists one after another (cui_gl_render_lists). */
+const cui_draw_data *cui__draw_data_merged(cui_ctx *ui) {
+    if (!ui->flat_stale) return &ui->merged_data;
+    ui->flat_stale = false;
+    int order[CUI_SURFACES], count = 0, nv = ui->dbufs[0].vtx_count, ni = ui->dbufs[0].idx_count, nc = ui->dbufs[0].cmd_count, nr = ui->dbufs[0].inst_count;
+    for (int i = 0; i < CUI_SURFACES; i++) {
+        if (!ui->surf[i].used) continue;
+        int k = count++;
+        while (k > 0 && ui->surf[order[k - 1]].order > ui->surf[i].order) { order[k] = order[k - 1]; k--; }
+        order[k] = i;
+        const cui_draw_buf *b = &ui->dbufs[1 + i];
+        nv += b->vtx_count; ni += b->idx_count; nc += b->cmd_count; nr += b->inst_count;
+    }
+    cui_draw_buf *f = &ui->flat;
+    f->vtx_count = f->idx_count = f->cmd_count = f->inst_count = 0;
+    CUI__GROW(ui, f->vtx, f->vtx_count, f->vtx_cap, nv);
+    CUI__GROW(ui, f->idx, f->idx_count, f->idx_cap, ni);
+    CUI__GROW(ui, f->cmd, f->cmd_count, f->cmd_cap, nc);
+    CUI__GROW(ui, f->inst, f->inst_count, f->inst_cap, nr);
+    for (int n = 0; n <= count; n++) {
+        const cui_draw_buf *b = &ui->dbufs[n ? 1 + order[n - 1] : 0];
+        int sx = n ? ui->surf[order[n - 1]].x : 0, sy = n ? ui->surf[order[n - 1]].y : 0;
+        if (b->vtx_count) memcpy(f->vtx + f->vtx_count, b->vtx, sizeof *b->vtx * (size_t)b->vtx_count);
+        if (b->inst_count) memcpy(f->inst + f->inst_count, b->inst, sizeof *b->inst * (size_t)b->inst_count);
+        for (int k = 0; (sx || sy) && k < b->vtx_count; k++) { f->vtx[f->vtx_count + k].x += (float)sx; f->vtx[f->vtx_count + k].y += (float)sy; }
+        for (int k = 0; (sx || sy) && k < b->inst_count; k++) cui__instance_move(&f->inst[f->inst_count + k], sx * 4, sy * 4);
+        for (int k = 0; k < b->idx_count; k++) f->idx[f->idx_count + k] = b->idx[k] + (uint32_t)f->vtx_count;
+        for (int k = 0; k < b->cmd_count; k++) {
+            cui_draw_cmd c = b->cmd[k];
+            c.clip.x += (float)sx; c.clip.y += (float)sy;
+            c.index_offset += (uint32_t)f->idx_count;
+            c.instance_offset += (uint32_t)f->inst_count;
+            f->cmd[f->cmd_count + k] = c;
+        }
+        f->vtx_count += b->vtx_count; f->idx_count += b->idx_count; f->cmd_count += b->cmd_count; f->inst_count += b->inst_count;
+    }
+    cui__data_of(&ui->merged_data, f);
+    return &ui->merged_data;
+}
+
+void cui__draw_free(cui_ctx *ui) {
+    cui__use_buf(ui, 0);
+    ui->dbufs[0] = cui__buf_of(&ui->dl);
+    for (int i = 0; i < 1 + CUI_SURFACES; i++) {
+        cui__free(ui, ui->dbufs[i].vtx); cui__free(ui, ui->dbufs[i].idx);
+        cui__free(ui, ui->dbufs[i].cmd); cui__free(ui, ui->dbufs[i].inst);
+    }
+    cui__free(ui, ui->flat.vtx); cui__free(ui, ui->flat.idx); cui__free(ui, ui->flat.cmd); cui__free(ui, ui->flat.inst);
+}
+
 void cui__draw_reset(cui_ctx *ui) {
     cui_draw_list *dl = &ui->dl;
+    cui__use_buf(ui, 0);
+    ui->dbuf_depth = 0;
+    ui->surf_order = 0;
+    for (int i = 0; i < CUI_SURFACES; i++) {
+        ui->surf[i].used = false;
+        ui->dbufs[1 + i].vtx_count = ui->dbufs[1 + i].idx_count = ui->dbufs[1 + i].cmd_count = ui->dbufs[1 + i].inst_count = 0;
+    }
     dl->vtx_count = dl->idx_count = dl->cmd_count = dl->inst_count = 0;
     dl->clip_depth = 1;
     cui_rect full = { 0, 0, ui->vw * ui->scale, ui->vh * ui->scale };

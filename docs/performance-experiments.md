@@ -6,6 +6,153 @@ The dismissed code was removed on 2026-11-17 and was never committed. What did l
 
 ## Adopted
 
+### Dirty tracking
+
+**What it is.** Each frame is compared with the one before, and only the box that changed is drawn and presented, nothing when nothing changed; on by default, with records, surfaces and the shared picture pool, built on 2026-12-02.
+
+**One thing changing.** `cui_gpu_bench_animators` (blinking dots, a spinner, hovers, a caret, a scroll inside one panel) with the original vertices, with records, and with records and dirty tracking, mean of alternated runs. The C7-350-Fedora, SC8280XP-A690-Arch and A18Pro-A18Pro-macOS rows are from 2026-12-03 (6 to 8 runs), with records drawn [without instancing](#records-drawn-without-instancing) by Vulkan and OpenGL. The other machines' rows are from the day before (10 runs), when every renderer instanced them; their Direct3D 12 and Metal rows are still how those renderers draw.
+
+| Machine | Renderer | Build | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB |
+|---|---|---|---|---|---|---|
+| HX370-890M-Arch | Vulkan | original | 3.2 | 4.4 | 105 | 30.6 |
+|  |  | records | 2.9 | 4.3 | 105 | 30.6 |
+|  |  | records + dirty tracking | 3.5 | 1.6 | 106 | 40.0 |
+|  | OpenGL | original | 3.5 | 4.0 | 160 | 46.1 |
+|  |  | records | 3.8 | 4.1 | 157 | 46.1 |
+|  |  | records + dirty tracking | 3.8 | 2.0 | 158 | 46.7 |
+| C7-350-Fedora | Vulkan | original | 2.5 | 4.2 | 60 | 74.1 |
+|  |  | records | 2.3 | 4.1 | 60 | 76.1 |
+|  |  | records + dirty tracking | 2.2 | 0.35 | 60 | 82.1 |
+|  | OpenGL | original | 2.5 | 4.3 | 61 | 35.6 |
+|  |  | records | 2.5 | 4.2 | 62 | 35.4 |
+|  |  | records + dirty tracking | 2.4 | 1.1 | 62 | 43.6 |
+| SC8280XP-A690-Arch | Vulkan | original | 4.1 | 1.8 | 23 | 17.8 |
+|  |  | records | 4.0 | 1.9 | 23 | 18.0 |
+|  |  | records + dirty tracking | 3.9 | 0.12 | 23 | 21.1 |
+|  | OpenGL | original | 4.7 | 2.0 | 66 | 28.3 |
+|  |  | records | 4.7 | 2.0 | 66 | 28.3 |
+|  |  | records + dirty tracking | 3.8 | 0.33 | 69 | 34.3 |
+| 5950X-6650XT-Win | Direct3D 12 | original | 2.9 | 3.5 | 61 | 18.9 |
+|  |  | records | 2.9 | 3.5 | 60 | 18.9 |
+|  |  | records + dirty tracking | 2.4 | 1.6 | 60 | 23.5 |
+|  | OpenGL | original | 5.0 | 2.2 | 96 | 31.7 |
+|  |  | records | 3.1 | 2.3 | 101 | 27.7 |
+|  |  | records + dirty tracking | 2.5 | 1.2 | 98 | 27.0 |
+| 12900KF-2080Ti-Win | Direct3D 12 | original | 2.3 | 2.8 | 79 | 45.1 |
+|  |  | records | 2.7 | 2.9 | 79 | 45.1 |
+|  |  | records + dirty tracking | 1.7 | 0.48 | 78 | 54.3 |
+|  | OpenGL | original | 2.6 | 0.42 | 65 | 46.6 |
+|  |  | records | 2.0 | 0.39 | 66 | 43.3 |
+|  |  | records + dirty tracking | 1.8 | 0.90 | 69 | 64.8 |
+| M5-M5-macOS | Metal | original | 7.3 | 18.0 | 90 | n/a |
+|  |  | records | 7.2 | 17.7 | 89 | n/a |
+|  |  | records + dirty tracking | 5.9 | 8.0 | 89 | n/a |
+|  | OpenGL | original | 9.2 | 26.4 | 92 | n/a |
+|  |  | records | 9.2 | 27.0 | 92 | n/a |
+|  |  | records + dirty tracking | 7.1 | 10.9 | 93 | n/a |
+| A18Pro-A18Pro-macOS | Metal | original | 12.4 | 33.1 | 88 | n/a |
+|  |  | records | 12.1 | 35.9 | 88 | n/a |
+|  |  | records + dirty tracking | 9.2 | 15.2 | 88 | n/a |
+|  | OpenGL | original | 13.6 | 43.3 | 91 | n/a |
+|  |  | records | 13.4 | 46.5 | 91 | n/a |
+|  |  | records + dirty tracking | 10.3 | 15.0 | 91 | n/a |
+
+**A mix.** `cui_gpu_bench_mixed`, phases of the bench above between gallery pages with their resizes.
+
+| Machine | Renderer | Build | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB |
+|---|---|---|---|---|---|---|
+| HX370-890M-Arch | Vulkan | original | 3.3 | 3.3 | 110 | 40.7 |
+|  |  | records | 3.5 | 3.3 | 109 | 40.7 |
+|  |  | records + dirty tracking | 3.8 | 2.0 | 112 | 52.4 |
+|  | OpenGL | original | 3.8 | 3.6 | 164 | 58.3 |
+|  |  | records | 4.3 | 3.6 | 166 | 60.1 |
+|  |  | records + dirty tracking | 4.1 | 2.5 | 166 | 79.1 |
+| C7-350-Fedora | Vulkan | original | 2.5 | 3.1 | 60 | 82.2 |
+|  |  | records | 2.5 | 3.1 | 60 | 84.2 |
+|  |  | records + dirty tracking | 2.5 | 1.1 | 60 | 90.2 |
+|  | OpenGL | original | 3.0 | 3.6 | 65 | 329.2 |
+|  |  | records | 3.0 | 3.6 | 66 | 323.0 |
+|  |  | records + dirty tracking | 3.0 | 1.9 | 66 | 179.8 |
+| SC8280XP-A690-Arch | Vulkan | original | 4.3 | 1.4 | 28 | 24.5 |
+|  |  | records | 4.5 | 1.4 | 27 | 24.6 |
+|  |  | records + dirty tracking | 4.3 | 0.49 | 27 | 28.2 |
+|  | OpenGL | original | 6.0 | 1.6 | 70 | 31.5 |
+|  |  | records | 6.1 | 1.6 | 70 | 31.1 |
+|  |  | records + dirty tracking | 5.4 | 0.80 | 72 | 40.0 |
+| 5950X-6650XT-Win | Direct3D 12 | original | 3.8 | 3.0 | 69 | 23.6 |
+|  |  | records | 3.5 | 3.0 | 68 | 23.4 |
+|  |  | records + dirty tracking | 3.2 | 1.7 | 68 | 29.8 |
+|  | OpenGL | original | 5.2 | 2.2 | 101 | 56.2 |
+|  |  | records | 3.6 | 2.3 | 103 | 52.9 |
+|  |  | records + dirty tracking | 3.9 | 1.7 | 104 | 64.4 |
+| 12900KF-2080Ti-Win | Direct3D 12 | original | 3.1 | 2.3 | 87 | 52.9 |
+|  |  | records | 2.8 | 2.3 | 86 | 52.9 |
+|  |  | records + dirty tracking | 3.2 | 1.0 | 86 | 64.0 |
+|  | OpenGL | original | 5.0 | 0.52 | 85 | 59.0 |
+|  |  | records | 4.7 | 0.42 | 82 | 57.1 |
+|  |  | records + dirty tracking | 5.1 | 1.3 | 85 | 108.0 |
+| M5-M5-macOS | Metal | original | 11.7 | 14.8 | 110 | n/a |
+|  |  | records | 11.5 | 15.7 | 108 | n/a |
+|  |  | records + dirty tracking | 10.8 | 9.9 | 107 | n/a |
+|  | OpenGL | original | 13.5 | 23.3 | 117 | n/a |
+|  |  | records | 13.8 | 23.5 | 111 | n/a |
+|  |  | records + dirty tracking | 12.3 | 15.8 | 112 | n/a |
+| A18Pro-A18Pro-macOS | Metal | original | 17.6 | 30.5 | 108 | n/a |
+|  |  | records | 17.3 | 32.5 | 106 | n/a |
+|  |  | records + dirty tracking | 15.3 | 22.3 | 106 | n/a |
+|  | OpenGL | original | 17.8 | 37.6 | 116 | n/a |
+|  |  | records | 17.6 | 40.2 | 111 | n/a |
+|  |  | records + dirty tracking | 15.8 | 25.3 | 111 | n/a |
+
+**Most of the window changing.** `cui_gpu_bench_full`, the gallery clicked, scrolled and resized: the case with the least to skip.
+
+| Machine | Renderer | Build | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB |
+|---|---|---|---|---|---|---|
+| HX370-890M-Arch | Vulkan | original | 4.5 | 2.9 | 114 | 40.7 |
+|  |  | records | 4.5 | 2.8 | 114 | 40.7 |
+|  |  | records + dirty tracking | 4.6 | 2.8 | 114 | 52.4 |
+|  | OpenGL | original | 5.0 | 3.9 | 169 | 59.6 |
+|  |  | records | 4.7 | 4.0 | 171 | 61.6 |
+|  |  | records + dirty tracking | 5.6 | 3.9 | 171 | 85.2 |
+| C7-350-Fedora | Vulkan | original | 3.2 | 2.5 | 60 | 84.2 |
+|  |  | records | 3.0 | 2.5 | 60 | 84.2 |
+|  |  | records + dirty tracking | 3.2 | 2.3 | 60 | 91.2 |
+|  | OpenGL | original | 4.3 | 3.8 | 67 | 323.3 |
+|  |  | records | 4.3 | 3.8 | 68 | 337.8 |
+|  |  | records + dirty tracking | 4.1 | 3.6 | 69 | 209.8 |
+| SC8280XP-A690-Arch | Vulkan | original | 5.1 | 1.3 | 29 | 25.6 |
+|  |  | records | 5.0 | 1.4 | 29 | 25.6 |
+|  |  | records + dirty tracking | 5.7 | 1.2 | 29 | 28.5 |
+|  | OpenGL | original | 8.9 | 1.8 | 71 | 34.8 |
+|  |  | records | 8.7 | 1.9 | 72 | 34.8 |
+|  |  | records + dirty tracking | 9.0 | 1.8 | 75 | 54.0 |
+| 5950X-6650XT-Win | Direct3D 12 | original | 5.4 | 2.3 | 71 | 21.3 |
+|  |  | records | 5.4 | 2.3 | 72 | 24.7 |
+|  |  | records + dirty tracking | 5.0 | 1.7 | 70 | 28.5 |
+|  | OpenGL | original | 7.5 | 2.5 | 109 | 57.9 |
+|  |  | records | 6.0 | 2.6 | 108 | 57.8 |
+|  |  | records + dirty tracking | 5.5 | 2.6 | 109 | 70.0 |
+| 12900KF-2080Ti-Win | Direct3D 12 | original | 4.3 | 2.0 | 96 | 53.9 |
+|  |  | records | 5.1 | 2.2 | 97 | 53.8 |
+|  |  | records + dirty tracking | 4.2 | 1.4 | 95 | 65.2 |
+|  | OpenGL | original | 9.6 | 0.79 | 92 | 59.3 |
+|  |  | records | 9.7 | 1.1 | 87 | 58.1 |
+|  |  | records + dirty tracking | 9.4 | 0.91 | 90 | 104.7 |
+| M5-M5-macOS | Metal | original | 20.3 | 16.9 | 114 | n/a |
+|  |  | records | 20.3 | 17.4 | 110 | n/a |
+|  |  | records + dirty tracking | 20.8 | 18.1 | 110 | n/a |
+|  | OpenGL | original | 22.3 | 24.2 | 126 | n/a |
+|  |  | records | 22.0 | 25.2 | 113 | n/a |
+|  |  | records + dirty tracking | 22.1 | 24.6 | 113 | n/a |
+| A18Pro-A18Pro-macOS | Metal | original | 26.5 | 35.1 | 114 | n/a |
+|  |  | records | 26.4 | 36.7 | 109 | n/a |
+|  |  | records + dirty tracking | 27.2 | 35.9 | 109 | n/a |
+|  | OpenGL | original | 26.0 | 42.2 | 123 | n/a |
+|  |  | records | 26.1 | 43.6 | 116 | n/a |
+|  |  | records + dirty tracking | 26.6 | 41.8 | 117 | n/a |
+
+**What it shows.** Where one thing changes, dirty tracking leaves the GPU a half to a fifteenth of the work and the CPU the same or less; in a mix, a third to two thirds less GPU work. Where most of the window changes, GPU time is level or lower on the three machines measured again. CPU there is 12% more with Vulkan on the SC8280XP-A690-Arch (5.7 against 5.1) and within the spread of the runs elsewhere. That cost has no single cause: a profile shows heavier submissions (a changed frame that is not most of the window is two passes, into the kept frame and then into the window), more waking to pace frames by the clock where a swap used to, and the compare itself. The earlier rows show 7% more GPU time with Metal on the M5-M5-macOS, which the A18Pro-A18Pro-macOS does not (2%, inside its spread). OpenGL on the 12900KF-2080Ti-Win reads more GPU time with dirty tracking, under 1.5% of that GPU and not steady between sessions. The kept frame is 2 to 12 MB of GPU memory with the GPU renderers and up to 49 MB with OpenGL.
+
 ### Records for shapes, lines and arcs
 
 **What it is.** One 40-byte record per rounded rect, shadow, image, glyph, line segment and arc (now how CUI draws every such shape), drawn by the vertices' own shader in the same order, built on 2026-12-02.

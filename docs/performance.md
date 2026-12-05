@@ -22,7 +22,15 @@ Other options: `--storm` (a new window size and display scale every 10 frames), 
 
 A 30 second headless run of the Notes example is part of `ctest`.
 
-`cui_gpu_bench` (`tests/gpu_bench.c`) compares renderers in a real window. On each page of the gallery the pointer hovers over a control, clicks two others and scrolls the content, with one idle frame after each action. Every other page the window jumps to a new size, and four pages drag it over a second as if the corner were held. A pass is about 12 seconds, held to 60 frames a second (`--fps N`, `--fps 0` for the display's rate). `--renderer gpu|opengl|software` picks the renderer and `--uncapped` stops it waiting for the display. It reports frame times, the resize calls, CPU time, peak memory, and how many moves and clicks landed on controls. It cannot see the GPU's or the compositor's load; the [GPU comparison](#direct3d-12-vulkan-and-metal-against-opengl) samples them from outside. ctest does not run it.
+Three benches compare renderers in a real window (`tests/gpu_bench.h`); each takes the same options and reports the same totals.
+
+`cui_gpu_bench_full` (`tests/gpu_bench_full.c`) changes most of the window in most frames. On each page of the gallery the pointer hovers over a control, clicks two others and scrolls the content, with one idle frame after each action. Every other page the window jumps to a new size, and four pages drag it over a second as if the corner were held. A pass is about 12 seconds, held to 60 frames a second (`--fps N`, `--fps 0` for the display's rate). `--renderer gpu|opengl|software` picks the renderer and `--uncapped` stops it waiting for the display. It reports frame times, the resize calls, CPU time, peak memory, and how many moves and clicks landed on controls. It cannot see the GPU's or the compositor's load; the [GPU comparison](#direct3d-12-vulkan-and-metal-against-opengl) samples them from outside. ctest does not run it.
+
+`cui_gpu_bench_animators` (`tests/gpu_bench_animators.c`) changes one small thing at a time, in ten phases of 100 frames on an operations dashboard: nothing, a blinking caret, blinking status dots, a spinner, the pointer moving down a list, then across buttons, a scroll inside the log panel, a progress bar, a counter, and the spinner, dots and caret together. It reports each phase's frame and build times; a pass is about 17 seconds.
+
+`cui_gpu_bench_mixed` (`tests/gpu_bench_mixed.c`) runs 20 rounds of one animators phase of 50 frames and then one gallery page with its resizes, about 25 seconds.
+
+`cui_test_dirty_rect --window` (`tests/test_dirty_rect.c`) measures what a frame costs when little of the window changes. It is one app window (tabs, a toolbar, a list with a light on every row, a long text with a row of pictures and a card of translucent panels in it, a panel of switches with a chart and a moving picture, a status bar), maximized so that it fills the display's pixels, and used 20 ways one after another: idle, a blinking caret, typing, hovering the toolbar and the list, scrolling, a spinner, the moving picture, a counter, the chart, a popover and a tooltip over the text, dragging a tab, and then the rare and the worst cases (a spinner and a progress bar in opposite corners, every light blinking, a light on the card of translucent panels, a bar that crosses everything, shapes added and removed, the whole window changing shade, several at once). It prints a row a use (frames built a second, CPU time, GPU time on Linux from the process's DRM `fdinfo`, the same for a process given with `--watch`, and what was presented in part and whole), then ordinary use, which weighs each use by how common it is, and the dearest. Run it once a setting to compare them: `--surfaces`, `--renderer gpu`. `--only TEXT` picks uses by name, `--size WxH` asks for a window of that size, and `--uncapped` stops it waiting for the display. Without `--window`, which is how ctest runs it, it draws the same headless and checks every partly drawn frame against the frame drawn whole.
 
 ## Results
 
@@ -123,7 +131,7 @@ Ten simulated minutes of each app, run one at a time on an otherwise idle machin
 
 The GPU renderers (`cui_gpu_*`) draw the same shapes with the same shader as OpenGL; they differ in how the picture reaches the compositor.
 
-**How it was run.** `cui_gpu_bench`, the gallery at 60 frames a second, 15 alternated runs per renderer on an idle machine; each cell is the mean. CPU and RAM are the bench's own; GPU busy and memory are the process's, sampled from outside (Windows GPU counters, Linux DRM `fdinfo`, `nvidia-smi` on NVIDIA). macOS gives only the whole GPU's busy figure. CPU is a share of one core.
+**How it was run.** `cui_gpu_bench_full`, the gallery at 60 frames a second, 15 alternated runs per renderer on an idle machine; each cell is the mean. CPU and RAM are the bench's own; GPU busy and memory are the process's, sampled from outside (Windows GPU counters, Linux DRM `fdinfo`, `nvidia-smi` on NVIDIA). macOS gives only the whole GPU's busy figure. CPU is a share of one core.
 
 | Machine | Renderer | App CPU % | GPU busy % | Peak RAM MB | GPU memory MB |
 |---|---|---|---|---|---|
@@ -148,3 +156,25 @@ The GPU renderers (`cui_gpu_*`) draw the same shapes with the same shader as Ope
 
 - The GPU renderer uses less CPU than OpenGL on every machine but the A18 Pro.
 - It keeps the GPU less busy everywhere but the 12900KF-2080Ti-Win, and holds less GPU memory everywhere but the RTX 5070; it takes more RAM than OpenGL on the HX370 machine and the 12900KF-2080Ti-Win.
+
+## Comparison against GPUI
+
+The same window built in [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (Zed's UI library, 0.2.2, drawing with wgpu on Vulkan) and in CUI (Vulkan, records and damage tracking), on Wayland on HX370-890M-Ubuntu: a toolbar, a sidebar, a 1000 row virtual list, a line chart and a spinner. Each app changes one thing every frame, from its own clock, and both ran at the display's 164 frames a second.
+
+**How it was run.** 3 alternated runs of 8 seconds per case, both on the Radeon 890M; CPU is a share of one core, GPU busy from DRM `fdinfo`, and the compositor is GNOME Shell. GPUI's list, chart and spinner are cached views of their own, so it rebuilds only what changed.
+
+| What changes | App CPU % GPUI | App CPU % CUI | GPU busy % GPUI | GPU busy % CUI | Compositor CPU % GPUI | Compositor CPU % CUI |
+|---|---|---|---|---|---|---|
+| Nothing | 0.0 | 0.2 | 0.0 | 0.0 | 4.4 | 5.4 |
+| Spinner | 8.3 | 3.9 | 6.7 | 1.4 | 10.6 | 14.3 |
+| One list row | 11.0 | 4.0 | 6.5 | 2.4 | 10.6 | 14.8 |
+| List scrolling | 12.1 | 4.1 | 6.5 | 6.6 | 11.6 | 13.6 |
+| Chart | 9.3 | 3.7 | 6.7 | 1.7 | 10.6 | 13.2 |
+| All of these | 11.1 | 4.2 | 6.5 | 6.2 | 10.5 | 14.5 |
+
+Peak RAM is 62 MB for CUI and 99 MB for GPUI; the stripped program is 0.8 MB and 23.7 MB.
+
+**Summary**
+
+- CUI uses a third to a half of GPUI's CPU, and with damage tracking a fifth to a third of its GPU time when a small part of the window changes; GPUI draws its whole scene every frame.
+- GNOME Shell spends more CPU on CUI's frames, which brings app and compositor CPU together to 17% to 19% for CUI against 19% to 24% for GPUI.

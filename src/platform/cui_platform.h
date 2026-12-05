@@ -15,21 +15,29 @@ struct cui_app {
     struct cui_gpu_renderer *gpu;       /* the platform's GPU renderer (CUI_D3D12, CUI_VULKAN or CUI_METAL builds) */
     uint8_t *sw_pixels;
     int sw_w, sw_h;
+    struct cui_damage *damage;         /* OpenGL: draws only what changed (damage_tracking) */
+    struct cui_presenter *presenter;   /* GPU renderers: shows the window's and surfaces' lists */
+    int native_surfaces;               /* surfaces are the system's own: 0 not asked, 1 yes, 2 no */
+    struct { bool shown; int x, y, w, h, order; } surface[CUI_SURFACES];   /* as the system has */
+    struct cui_damage *surface_damage[CUI_SURFACES];   /* per system surface, made on first use */
     bool software;
     bool running;
     bool in_frame;
     bool presented_once;
-    bool force_present;       /* software: the window needs the whole picture again (exposed, resized) */
+    bool force_present;       /* the window needs the whole picture again (exposed, resized) */
+    bool held_frame;          /* the last frame changed nothing and was not presented */
     double last_time;
     double last_present;
     double hz, hz_checked;     /* display refresh rate (60 when the backend cannot tell) and when it was asked */
     double pace_start;         /* vsync check: start of the current run of animation frames */
+    double pace_anchor;        /* damage tracking: start of the display period, per the last swap */
     int pace_frames, pace_fast;
     bool vsync_off;            /* vsync was asked for, but the swap does not wait: pace by the clock */
     bool present_fast;         /* the backend presents without vsync for a window transition: pace by the clock */
     void (*frame_cb)(cui_ctx *ui, void *user);
     void *frame_user;
     bool in_live_resize;
+    bool live_resize;          /* the window is being dragged to a new size (Cocoa, Win32) */
     void *plat;                /* backend state */
     bool title_bar;            /* desc.custom_title_bar took effect: the system's title bar is gone */
     char *clipboard;           /* last clipboard string handed to CUI */
@@ -62,6 +70,19 @@ double cui__plat_now(void);
 int cui__plat_system_dark(void);                      /* -1 unknown, 0 light, 1 dark */
 bool cui__plat_file_dialog(cui_app *app, const cui_file_dialog_opts *o, char *out, size_t cap);
 bool cui__plat_open_url(const char *url);
+
+
+/* Surfaces (cui_box.surface) as surfaces of the system's, which it lays over the window.
+ * cui__plat_surface_begin makes the one for `slot` the one OpenGL draws to: w by h pixels with its
+ * top left at x, y pixels of the window, above the surfaces of lower order. False when the backend
+ * has no such surfaces: the frame is then drawn as one list. cui__plat_surface_end shows what was
+ * drawn and makes the window the one drawn to again. cui__plat_surface_move puts one
+ * that was drawn before somewhere else, or elsewhere in the order, without drawing it again.
+ * cui__plat_surface_hide takes one that holds nothing off the screen. */
+bool cui__plat_surface_begin(cui_app *app, int slot, int x, int y, int w, int h, int order);
+void cui__plat_surface_end(cui_app *app, int slot);
+void cui__plat_surface_move(cui_app *app, int slot, int x, int y, int order);
+void cui__plat_surface_hide(cui_app *app, int slot);
 
 /* Shared helpers for backends. */
 void cui__app_render(cui_app *app);                   /* end frame (if open), render, present */
